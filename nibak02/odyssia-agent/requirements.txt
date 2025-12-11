@@ -1,0 +1,6 @@
+google-adk
+openai
+litellm
+python-dotenv
+requests
+pinecone
