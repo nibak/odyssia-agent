@@ -3,6 +3,7 @@ import os
 import logging
 from typing import List, Dict, Any, Optional
 import json
+import requests
 from openai import AzureOpenAI
 from pinecone import Pinecone
 
@@ -17,6 +18,10 @@ AZURE_OPENAI_KEY = os.getenv("AZURE_OPENAI_KEY") or os.getenv("AZURE_API_KEY")
 
 PINECONE_API_KEY = os.getenv("PINECONE_API_KEY")
 PINECONE_INDEX_NAME = os.getenv("PINECONE_INDEX_NAME", "location-offerings")
+
+# JourneyMate API configuration
+JOURNEYMATE_API_URL = os.getenv("JOURNEYMATE_API_URL", "https://api.getjourneymate.com")
+JOURNEYMATE_API_KEY = os.getenv("JOURNEYMATE_API_KEY")
 
 class OfferingSearcher:
     def __init__(self):
@@ -120,3 +125,37 @@ def search_offerings(query: str, region: str = None) -> str:
     results = searcher.search(query, limit=5, filters=filters)
     
     return json.dumps(results, indent=2)
+
+
+def get_bespoke_variables() -> str:
+    """
+    Fetch bespoke variables from JourneyMate API.
+
+    Makes a GET request to `{JOURNEYMATE_API_URL}/bespoke-variables` and returns
+    the JSON response as a pretty-formatted string. If an API key is provided via
+    `JOURNEYMATE_API_KEY`, it will be sent as a Bearer token.
+
+    Returns:
+        A JSON string representing the list of bespoke variables, or an error message.
+    """
+    endpoint = f"{JOURNEYMATE_API_URL.rstrip('/')}/bespoke-variables"
+    headers = {
+        "Accept": "application/json",
+    }
+    if JOURNEYMATE_API_KEY:
+        headers["Authorization"] = f"Bearer {JOURNEYMATE_API_KEY}"
+
+    try:
+        logger.info(f"Fetching bespoke variables from: {endpoint}")
+        resp = requests.get(endpoint, headers=headers, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+        return json.dumps(data, indent=2)
+    except requests.HTTPError as e:
+        status = getattr(e.response, 'status_code', 'unknown')
+        text = getattr(e.response, 'text', '')
+        logger.error(f"HTTP error fetching bespoke variables: {status} {text}")
+        return f"Error fetching bespoke variables: HTTP {status}"
+    except Exception as e:
+        logger.error(f"Unexpected error fetching bespoke variables: {e}")
+        return "Error fetching bespoke variables."

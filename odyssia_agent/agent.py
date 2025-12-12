@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 # Use LiteLlm to connect to Azure OpenAI
 model = LiteLlm(
-    model="gpt-4.1",
+    model="azure/gpt-4.1",
     api_key=os.getenv("AZURE_API_KEY"),
     api_base=os.getenv("AZURE_API_BASE"),
     api_version=os.getenv("AZURE_API_VERSION"),
