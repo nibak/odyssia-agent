@@ -146,3 +146,6 @@ dmypy.json
 .idea/
 *.swp
 *.swo
+
+scratch
+.adk
