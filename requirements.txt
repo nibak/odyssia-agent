@@ -4,3 +4,5 @@ litellm
 python-dotenv
 requests
 pinecone
+fastapi
+uvicorn

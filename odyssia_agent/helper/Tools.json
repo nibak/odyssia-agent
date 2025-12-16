@@ -1,0 +1,139 @@
+{
+    "tools": [
+        {
+            "name": "search_offerings",
+            "description": "Search for tours and activities matching the query using vector similarity over offerings.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "The search query (e.g., 'wine tour', 'jet boat')."
+                    },
+                    "region": {
+                        "type": [
+                            "string",
+                            "null"
+                        ],
+                        "description": "Optional region filter (e.g., 'Canterbury')."
+                    }
+                },
+                "required": [
+                    "query"
+                ]
+            }
+        },
+        {
+            "name": "get_bespoke_variables",
+            "description": "Fetch bespoke add-on/service variables from JourneyMate API.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        },
+        {
+            "name": "build_bespoke_builder",
+            "description": "Compose a BespokeBuilderPayload using JourneyMate bespoke variables as a 'Services' category.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "location_id": {
+                        "type": "string"
+                    },
+                    "location_name": {
+                        "type": "string"
+                    },
+                    "description": {
+                        "type": [
+                            "string",
+                            "null"
+                        ],
+                        "default": null
+                    },
+                    "image_url": {
+                        "type": [
+                            "string",
+                            "null"
+                        ],
+                        "default": null
+                    },
+                    "budget": {
+                        "type": "string",
+                        "default": "standard"
+                    },
+                    "participants": {
+                        "type": "integer",
+                        "default": 2
+                    },
+                    "interests": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        },
+                        "default": []
+                    },
+                    "currency": {
+                        "type": "string",
+                        "default": "USD"
+                    }
+                },
+                "required": [
+                    "location_id",
+                    "location_name"
+                ]
+            }
+        },
+        {
+            "name": "start_bespoke_builder",
+            "description": "Convenience tool to start a Bespoke Builder without requiring known location details.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "location_id": {
+                        "type": "string",
+                        "default": "loc_unknown"
+                    },
+                    "location_name": {
+                        "type": "string",
+                        "default": "Custom Experience"
+                    },
+                    "description": {
+                        "type": [
+                            "string",
+                            "null"
+                        ],
+                        "default": null
+                    },
+                    "image_url": {
+                        "type": [
+                            "string",
+                            "null"
+                        ],
+                        "default": null
+                    },
+                    "budget": {
+                        "type": "string",
+                        "default": "standard"
+                    },
+                    "participants": {
+                        "type": "integer",
+                        "default": 2
+                    },
+                    "interests": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        },
+                        "default": []
+                    },
+                    "currency": {
+                        "type": "string",
+                        "default": "USD"
+                    }
+                },
+                "required": []
+            }
+        }
+    ]
+}

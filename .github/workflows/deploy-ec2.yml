@@ -1,0 +1,86 @@
+name: Agent Deployment
+
+on:
+  push:
+    branches:
+      - main
+      - dev
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ap-southeast-2
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set environment variables
+        id: set-env
+        run: |
+          if [ ${{ github.ref }} = 'refs/heads/main' ]; then
+            echo "ECR_REPOSITORY=odyssia-agent" >> $GITHUB_ENV
+          else
+            echo "ECR_REPOSITORY=odyssia-agent-dev" >> $GITHUB_ENV
+          fi
+
+      - name: Build, tag, and push images to Amazon ECR
+        id: build-image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build --platform linux/amd64 -f Dockerfile -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG-ec2 .
+          docker tag $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG-ec2 $ECR_REGISTRY/$ECR_REPOSITORY:latest-ec2
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest-ec2
+
+          echo "lambda-image=$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG-lambda" >> $GITHUB_OUTPUT
+          echo "ec2-image=$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG-ec2" >> $GITHUB_OUTPUT
+
+      - name: Deploy to EC2
+        uses: appleboy/ssh-action@v1.0.3
+        env:
+          IMAGE_URI: ${{ steps.build-image.outputs.ec2-image }}
+          AZURE_API_BASE: ${{ secrets.AZURE_API_BASE }}
+          AZURE_API_KEY: ${{ secrets.AZURE_API_KEY }}
+          AZURE_API_VERSION: ${{ secrets.AZURE_API_VERSION }}
+          ENV: PROD
+          JOURNEYMATE_API_URL: "https://api.getjourneymate.com/api/bespokeVariablesByLocation"
+          PINECONE_API_KEY: ${{ secrets.PINECONE_API_KEY }}
+        with:
+          host: ${{ env.HOST }}
+          username: ${{ env.USER }}
+          key: ${{ env.KEY }}
+          port: ${{ env.PORT || '22' }}
+          envs: IMAGE_URI,AZURE_API_BASE,AZURE_API_KEY,AZURE_API_VERSION,AZURE_OPENAI_KEY,DATABASE_URL,ENV,JOURNEYMATE_API_KEY,PINECONE_API_KEY,APP_PORT
+          script: |
+            set -euo pipefail
+            if ! command -v docker >/dev/null 2>&1; then
+              echo "Docker is not installed on the host. Please install Docker." >&2
+              exit 1
+            fi
+            echo "IMAGE_URI=${IMAGE_URI}"
+            docker pull "${IMAGE_URI}"
+            docker stop odyssia-agent || true
+            docker rm odyssia-agent || true
+            docker run -d --name odyssia-agent --restart always -p ${APP_PORT:-9090}:9090 \
+              -e AZURE_API_BASE="$AZURE_API_BASE" \
+              -e AZURE_API_KEY="$AZURE_API_KEY" \
+              -e AZURE_API_VERSION="$AZURE_API_VERSION" \
+              -e AZURE_OPENAI_KEY="$AZURE_OPENAI_KEY" \
+              -e DATABASE_URL="$DATABASE_URL" \
+              -e ENV="$ENV" \
+              -e JOURNEYMATE_API_KEY="$JOURNEYMATE_API_KEY" \
+              -e PINECONE_API_KEY="$PINECONE_API_KEY" \
+              "$IMAGE_URI"

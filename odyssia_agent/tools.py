@@ -22,6 +22,17 @@ PINECONE_INDEX_NAME = os.getenv("PINECONE_INDEX_NAME", "location-offerings")
 # JourneyMate API configuration
 JOURNEYMATE_API_URL = os.getenv("JOURNEYMATE_API_URL", "https://api.getjourneymate.com")
 JOURNEYMATE_API_KEY = os.getenv("JOURNEYMATE_API_KEY")
+# Runtime override from incoming API requests; prefer this over env
+JOURNEYMATE_BEARER: Optional[str] = None
+
+def set_journeymate_bearer(token: Optional[str]) -> None:
+    """Set a runtime Bearer token for JourneyMate API calls.
+
+    When provided, this token will be used for Authorization headers
+    instead of any environment variable.
+    """
+    global JOURNEYMATE_BEARER
+    JOURNEYMATE_BEARER = token if token else None
 
 class OfferingSearcher:
     def __init__(self):
@@ -132,8 +143,10 @@ def get_bespoke_variables() -> str:
     Fetch bespoke variables from JourneyMate API.
 
     Makes a GET request to `{JOURNEYMATE_API_URL}/bespoke-variables` and returns
-    the JSON response as a pretty-formatted string. If an API key is provided via
-    `JOURNEYMATE_API_KEY`, it will be sent as a Bearer token.
+    the JSON response as a pretty-formatted string. If a Bearer token is provided
+    at runtime via `set_journeymate_bearer`, it will be sent in the Authorization
+    header. Environment `JOURNEYMATE_API_KEY` will not be used when a runtime
+    token is present.
 
     Returns:
         A JSON string representing the list of bespoke variables, or an error message.
@@ -142,7 +155,11 @@ def get_bespoke_variables() -> str:
     headers = {
         "Accept": "application/json",
     }
-    if JOURNEYMATE_API_KEY:
+    # Prefer runtime bearer token from API request
+    if JOURNEYMATE_BEARER:
+        headers["Authorization"] = f"Bearer {JOURNEYMATE_BEARER}"
+    elif JOURNEYMATE_API_KEY:
+        # Fallback to env only if no runtime token provided
         headers["Authorization"] = f"Bearer {JOURNEYMATE_API_KEY}"
 
     try:
@@ -159,3 +176,113 @@ def get_bespoke_variables() -> str:
     except Exception as e:
         logger.error(f"Unexpected error fetching bespoke variables: {e}")
         return "Error fetching bespoke variables."
+
+
+def build_bespoke_builder(
+    location_id: str,
+    location_name: str,
+    description: str = "",
+    image_url: str = "",
+    budget: str = "standard",
+    participants: int = 2,
+    interests: Optional[List[str]] = None,
+    currency: str = "USD"
+) -> str:
+    """
+    Compose a BespokeBuilderPayload using JourneyMate bespoke variables as a "Services" category.
+
+    Args:
+        location_id: Identifier of the location (e.g., "loc_domaine_odyssia").
+        location_name: Human-readable name of the location.
+        description: Optional description for the location card.
+        image_url: Optional image URL.
+        budget: Preference string (e.g., "luxury", "standard").
+        participants: Number of participants.
+        interests: List of interests.
+        currency: Currency code for estimates.
+
+    Returns:
+        JSON string of BespokeBuilderPayload suitable for AgentResponse.payload.
+    """
+    try:
+        raw = get_bespoke_variables()
+        variables = json.loads(raw)
+    except Exception as e:
+        logger.error(f"Failed to load bespoke variables: {e}")
+        variables = []
+
+    # Map variables to Offering objects under Services category
+    services_offerings = []
+    for v in variables if isinstance(variables, list) else []:
+        offer: Dict[str, Any] = {
+            "id": str(v.get("id")),
+            "name": v.get("name", "Service"),
+            "description": v.get("description", ""),
+            "category": "service",
+        }
+        attrs: Dict[str, Any] = {
+            "Pricing Type": v.get("pricingType"),
+            "Duration (mins)": v.get("duration"),
+            "Availability": v.get("availability"),
+            "Active": v.get("isActive"),
+            "Price": v.get("price"),
+        }
+        # Remove None values from attributes
+        offer["attributes"] = {k: val for k, val in attrs.items() if val is not None}
+        services_offerings.append(offer)
+
+    payload = {
+        "status": "draft",
+        "currentDraft": {
+            "id": f"draft_{location_id}",
+            "name": f"Custom Experience at {location_name}",
+            "location": {
+                "id": location_id,
+                "name": location_name,
+                "description": description,
+                "imageUrl": image_url or None,
+            },
+            "totalPriceEstimate": {"amount": 0, "currency": currency, "isEstimate": True},
+            "selectedOfferings": [],
+            "specialRequests": [],
+            "preferences": {
+                "budget": budget,
+                "participants": participants,
+                "interests": interests or [],
+            },
+        },
+        "availableCategories": [
+            {
+                "name": "Services",
+                "offerings": services_offerings,
+            }
+        ],
+    }
+
+    return json.dumps(payload, indent=2)
+
+
+def start_bespoke_builder(
+    location_id: str = "loc_unknown",
+    location_name: str = "Custom Experience",
+    description: str = "",
+    image_url: str = "",
+    budget: str = "standard",
+    participants: int = 2,
+    interests: Optional[List[str]] = None,
+    currency: str = "USD"
+) -> str:
+    """
+    Convenience tool to start a Bespoke Builder without requiring known location details.
+    Uses default identifiers and includes JourneyMate Services category.
+    """
+    return build_bespoke_builder(
+        location_id=location_id,
+        location_name=location_name,
+        description=description,
+        image_url=image_url,
+        budget=budget,
+        participants=participants,
+        interests=interests,
+        currency=currency,
+    )
