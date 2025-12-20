@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 class LocationEmbedder:
     def __init__(self):
         # Azure OpenAI configuration
-        self.azure_openai_api_key = os.getenv("AZURE_OPENAI_KEY")
+        self.azure_openai_api_key = os.getenv("AZURE_API_KEY")
         self.azure_openai_endpoint = os.getenv("AZURE_OPENAI_ENDPOINT", "https://kaart-mbvvcj12-eastus2.cognitiveservices.azure.com/")
         self.azure_openai_deployment = os.getenv("AZURE_OPENAI_DEPLOYMENT", "text-embedding-3-small")
         self.azure_openai_api_version = os.getenv("AZURE_OPENAI_API_VERSION", "2024-12-01-preview")
@@ -32,7 +32,7 @@ class LocationEmbedder:
         self.pinecone_index_name = os.getenv("PINECONE_INDEX_NAME", "location-offerings")
         
         if not self.azure_openai_api_key:
-            raise ValueError("AZURE_OPENAI_KEY environment variable is required")
+            raise ValueError("AZURE_API_KEY environment variable is required")
         if not self.pinecone_api_key:
             raise ValueError("PINECONE_API_KEY environment variable is required")
         
@@ -47,7 +47,7 @@ class LocationEmbedder:
         self.locations_endpoint = "https://api.getjourneymate.com/locations"
         
         # Use the provided token
-        # self.bearer_token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJhdXRoU291cmNlIjoiZW1haWwiLCJlbWFpbCI6ImFnZW50QHRlc3QuY29tIiwiZXhwIjoxNzU1NDcyNzc0LCJpYXQiOjE3NTUzODYzNzQsImlzcyI6ImpvdXJuZXltYXRlIiwicm9sZSI6ImF1dGhlbnRpY2F0ZWQiLCJzdWIiOm51bGwsInRva2VuVHlwZSI6ImN1c3RvbWVyIiwidXNlcklkIjo2fQ.RK9_gHyB394m2KR6CZfocSkwxB_jXfpQqMc6Xq2FLfU"
+        self.bearer_token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJhdXRoU291cmNlIjoiZW1haWwiLCJlbWFpbCI6InRlc3RAZ21haWwuY29tIiwiZXhwIjoxNzY2MzAxOTY2LCJmb3JjZVBhc3N3b3JkUmVzZXQiOmZhbHNlLCJpYXQiOjE3NjYyMTU1NjYsImlzcyI6ImpvdXJuZXltYXRlIiwicm9sZSI6ImlzZGV2Iiwic2NvcGUiOlsicmVhZC1sb2NhdGlvbnMiLCJ3cml0ZS1sb2NhdGlvbnMiLCJyZWFkLWJvb2tpbmciLCJ3cml0ZS1ib29raW5nIiwicmVhZC1hbmFseXRpY3MiXSwidG9rZW5UeXBlIjoiYnVzaW5lc3MiLCJ1c2VySWQiOjJ9.eq9b_MGkjE2swf9GwNLH2EJ1RUWffxTXtY5_rxzVMXc"
         
     def delete_all_vectors(self):
         """Delete all vectors from Pinecone index"""
