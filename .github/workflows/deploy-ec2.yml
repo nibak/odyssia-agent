@@ -78,7 +78,6 @@ jobs:
               -e AZURE_API_BASE="$AZURE_API_BASE" \
               -e AZURE_API_KEY="$AZURE_API_KEY" \
               -e AZURE_API_VERSION="$AZURE_API_VERSION" \
-              -e AZURE_OPENAI_KEY="$AZURE_OPENAI_KEY" \
               -e DATABASE_URL="$DATABASE_URL" \
               -e ENV="$ENV" \
               -e JOURNEYMATE_API_KEY="$JOURNEYMATE_API_KEY" \
