@@ -107,8 +107,11 @@ if os.getenv("LITELLM_DEBUG", "0") in {"1", "true", "True"}:
     logger.warning(f"Failed to enable LiteLLM debug: {e}")
 
 
-def respond_to_text(message: str):
+def respond_to_text(message: str, session_id: str, metadata: dict | None = None):
   """Invoke the root agent with a user message and return parsed JSON.
+
+  Includes `session_id` and optional `metadata` when invoking the agent to
+  allow downstream components to associate context with the conversation.
 
   Tries common invocation methods to avoid tight coupling to ADK call signatures.
   Returns a Python dict representing the AgentResponse. If the agent returns a
@@ -116,6 +119,9 @@ def respond_to_text(message: str):
   """
   if not isinstance(message, str) or not message.strip():
     raise ValueError("message must be a non-empty string")
+  if not isinstance(session_id, str) or not session_id.strip():
+    raise ValueError("session_id must be a non-empty string")
+  logger.info(f"respond_to_text invoked for session_id={session_id}")
 
   result = None
   # Try common method names in order
@@ -123,15 +129,25 @@ def respond_to_text(message: str):
     try:
       method = getattr(root_agent, method_name, None)
       if callable(method):
-        # Try positional call, then keyword variants commonly used
-        try:
-          result = method(message)
-        except TypeError:
+        # Try several signatures with session context, then minimal fallbacks
+        attempts = [
+          ((message,), {"session_id": session_id, "metadata": metadata}),
+          ((), {"user_message": message, "session_id": session_id, "metadata": metadata}),
+          ((), {"input": message, "session_id": session_id, "metadata": metadata}),
+          ((message,), {}),
+          ((), {"user_message": message}),
+          ((), {"input": message}),
+        ]
+        for args, kwargs in attempts:
           try:
-            result = method(user_message=message)
+            if kwargs.get("metadata") is None:
+              kwargs.pop("metadata")
+            result = method(*args, **kwargs)
+            break
           except TypeError:
-            result = method(input=message)
-        break
+            continue
+        if result is not None:
+          break
     except Exception as e:
       logger.warning(f"root_agent.{method_name} failed: {e}")
   # Try call as callable
@@ -140,10 +156,20 @@ def respond_to_text(message: str):
     # Fallback: use LiteLLM directly with system instruction and user message
     try:
       import json as _json
+      # Inject session context into system message to preserve conversation mapping
+      session_lines = [f"Session-ID: {session_id}"]
+      if metadata:
+        try:
+          session_lines.append(f"Session-Metadata: { _json.dumps(metadata, ensure_ascii=False) }")
+        except Exception:
+          session_lines.append(f"Session-Metadata: {metadata}")
+      system_content = (instruction_text or "").strip()
+      if session_lines:
+        system_content = (system_content + "\n\n" + "\n".join(session_lines)).strip()
       llm_result = litellm.completion(
         model=model.model,  # use same configured model name
         messages=[
-          {"role": "system", "content": instruction_text},
+          {"role": "system", "content": system_content},
           {"role": "user", "content": message},
         ],
         temperature=model.temperature if hasattr(model, "temperature") else 0.1,

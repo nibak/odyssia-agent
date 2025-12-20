@@ -22,6 +22,8 @@ app = FastAPI(title="Odyssia Agent API", version="0.1.0")
 
 
 class ChatRequest(BaseModel):
+    # Required session identifier to tie requests to a conversation
+    session_id: str
     message: str
     metadata: Optional[Dict[str, Any]] = None
 
@@ -40,7 +42,10 @@ def agent_respond(req: ChatRequest, authorization: Optional[str] = Header(defaul
             token = authorization.split(" ", 1)[1].strip()
         set_journeymate_bearer(token)
 
-        result = respond_to_text(req.message)
+        # Log session context; downstream components can be extended to use it
+        logger.info(f"Session: {req.session_id} - Processing message")
+
+        result = respond_to_text(req.message, session_id=req.session_id, metadata=req.metadata)
         # Ensure it's JSON-serializable
         return JSONResponse(content=result)
     except ValueError as ve:
