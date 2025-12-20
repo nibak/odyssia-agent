@@ -63,7 +63,7 @@ jobs:
           host: ${{ secrets.EC2_HOST }}
           username: ec2-user
           key: ${{ secrets.EC2_SSH_KEY }}
-          envs: IMAGE_URI,AZURE_API_BASE,AZURE_API_KEY,AZURE_API_VERSION,AZURE_OPENAI_KEY,DATABASE_URL,ENV,JOURNEYMATE_API_KEY,PINECONE_API_KEY,APP_PORT
+          envs: IMAGE_URI,AZURE_API_BASE,AZURE_API_KEY,AZURE_API_VERSION,AZURE_OPENAI_KEY,DATABASE_URL,ENV,JOURNEYMATE_API_KEY,PINECONE_API_KEY,APP_PORT,JOURNEYMATE_API_URL
           script: |
             set -euo pipefail
             if ! command -v docker >/dev/null 2>&1; then
