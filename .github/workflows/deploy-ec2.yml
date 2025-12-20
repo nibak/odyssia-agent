@@ -74,7 +74,7 @@ jobs:
             docker pull "${IMAGE_URI}"
             docker stop odyssia-agent || true
             docker rm odyssia-agent || true
-            docker run -d --name odyssia-agent --restart always -p ${APP_PORT:-9090}:9090 \
+            docker run -d --name odyssia-agent --restart always -p 9090:9000 \
               -e AZURE_API_BASE="$AZURE_API_BASE" \
               -e AZURE_API_KEY="$AZURE_API_KEY" \
               -e AZURE_API_VERSION="$AZURE_API_VERSION" \
