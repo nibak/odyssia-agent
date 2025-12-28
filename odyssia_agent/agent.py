@@ -1,5 +1,6 @@
 
 import os
+import re
 import logging
 import json
 from typing import Any, Dict, Optional
@@ -82,9 +83,16 @@ _SEARCH_KEYWORDS = (
   "suggestions",
   "experiences",
   "tours",
+  "tour",
   "itinerary",
   "plan",
 )
+
+
+def _slugify(value: str) -> str:
+  cleaned = re.sub(r"[^a-z0-9]+", "_", value.strip().lower())
+  cleaned = cleaned.strip("_") or "custom"
+  return cleaned
 
 
 def _should_run_auto_search(message: str, metadata: Optional[Dict[str, Any]]) -> bool:
@@ -105,6 +113,157 @@ def _should_run_auto_search(message: str, metadata: Optional[Dict[str, Any]]) ->
   return any(keyword in text for keyword in _SEARCH_KEYWORDS)
 
 
+def _should_run_auto_builder(message: str, metadata: Optional[Dict[str, Any]]) -> bool:
+  if metadata:
+    if metadata.get("skip_auto_builder"):
+      return False
+    if metadata.get("force_auto_builder"):
+      return True
+    intent = str(metadata.get("intent", "")).lower()
+    if intent in {"bespoke_builder", "builder_only", "bespoke_only", "custom_builder"}:
+      return True
+    if intent in {"search", "recommendation", "package_recommendation"}:
+      return False
+  text = message.lower()
+  return any(keyword in text for keyword in _BESPOKE_KEYWORDS)
+
+
+def _extract_location_hint(message: str, metadata: Optional[Dict[str, Any]]) -> Optional[str]:
+  if metadata:
+    for key in ("location_name", "location", "region", "destination", "location_region"):
+      val = metadata.get(key)
+      if isinstance(val, str) and val.strip():
+        return val.strip()
+  patterns = [
+    r"(?:in|at|around)\s+([A-Za-z][A-Za-z\s]+)",
+    r"for\s+([A-Za-z][A-Za-z\s]+)",
+  ]
+  for pattern in patterns:
+    match = re.search(pattern, message, re.IGNORECASE)
+    if match:
+      candidate = match.group(1)
+      candidate = re.split(r"\b(?:tour|trip|package|experience|activity|adventure)s?\b", candidate, 1)[0]
+      candidate = candidate.strip()
+      if candidate:
+        return candidate
+  stripped = message.strip()
+  if 0 < len(stripped) <= 60 and len(stripped.split()) <= 6:
+    return stripped
+  return None
+
+
+def _extract_participants_hint(message: str, metadata: Optional[Dict[str, Any]]) -> Optional[int]:
+  if metadata:
+    participants = metadata.get("participants")
+    if isinstance(participants, int) and participants > 0:
+      return participants
+  match = re.search(r"(\d+)\s+(?:people|participants|guests|persons)", message, re.IGNORECASE)
+  if match:
+    return int(match.group(1))
+  return None
+
+
+def _execute_search(query: str, metadata: Optional[Dict[str, Any]]):
+  region_hint = None
+  if metadata:
+    region_hint = metadata.get("region") or metadata.get("location_region")
+  try:
+    raw = search_offerings(query, region=region_hint)
+    try:
+      payload = json.loads(raw)
+    except json.JSONDecodeError:
+      payload = None
+    return raw, payload
+  except Exception as e:
+    logger.warning(f"search_offerings failed; continuing without results: {e}")
+    return None, None
+
+
+def _execute_builder(message: str, metadata: Optional[Dict[str, Any]]):
+  location_hint = _extract_location_hint(message, metadata)
+  participants_hint = _extract_participants_hint(message, metadata)
+  budget_hint = None
+  interests_hint = None
+  currency_hint = None
+  if metadata:
+    budget_hint = metadata.get("budget")
+    interests_hint = metadata.get("interests")
+    currency_hint = metadata.get("currency")
+
+  kwargs: Dict[str, Any] = {}
+  builder_fn = start_bespoke_builder
+  if location_hint:
+    builder_fn = build_bespoke_builder
+    kwargs["location_id"] = f"loc_{_slugify(location_hint)}"
+    kwargs["location_name"] = location_hint
+  if participants_hint:
+    kwargs["participants"] = participants_hint
+  if budget_hint:
+    kwargs["budget"] = budget_hint
+  if interests_hint:
+    kwargs["interests"] = interests_hint
+  if currency_hint:
+    kwargs["currency"] = currency_hint
+  if not location_hint:
+    if metadata and metadata.get("location_name"):
+      kwargs["location_name"] = metadata.get("location_name")
+    if metadata and metadata.get("location_id"):
+      kwargs["location_id"] = metadata.get("location_id")
+
+  try:
+    raw = builder_fn(**kwargs)
+    payload = json.loads(raw)
+    return raw, payload
+  except Exception as e:
+    logger.warning(f"Builder tool execution failed: {e}")
+    return None, None
+
+
+def _enforce_response_contract(
+  response: Dict[str, Any],
+  search_payload: Optional[Any],
+  user_query: str,
+  metadata: Optional[Dict[str, Any]],
+  builder_required: bool,
+  builder_payload: Optional[Any],
+):
+  finalized = dict(response)
+  if finalized.get("suggestedActions") is None:
+    finalized["suggestedActions"] = []
+
+  if finalized.get("type") == "package_recommendation":
+    payload = finalized.get("payload")
+    if not isinstance(payload, list):
+      payload = None
+    final_payload = payload or search_payload
+    if final_payload is None:
+      _, final_payload = _execute_search(user_query, metadata)
+    if final_payload is None:
+      final_payload = []
+    finalized["payload"] = final_payload
+
+  if builder_required:
+    if finalized.get("type") != "bespoke_builder":
+      final_builder_payload = builder_payload
+      if final_builder_payload is None:
+        _, final_builder_payload = _execute_builder(user_query, metadata)
+      if final_builder_payload is not None:
+        finalized["type"] = "bespoke_builder"
+        if not finalized.get("message"):
+          finalized["message"] = "Here is a bespoke draft based on your request."
+        finalized["payload"] = final_builder_payload
+        if not finalized["suggestedActions"]:
+          finalized["suggestedActions"] = [
+            {"label": "Adjust draft", "value": "update draft", "type": "button"},
+            {"label": "Confirm draft", "value": "confirm draft", "type": "button"},
+          ]
+    else:
+      if finalized.get("payload") is None and builder_payload is not None:
+        finalized["payload"] = builder_payload
+
+  return finalized
+
+
 def respond_to_text(message: str, session_id: str, metadata: dict | None = None):
   """Invoke the root agent with a user message and return parsed JSON.
 
@@ -121,6 +280,7 @@ def respond_to_text(message: str, session_id: str, metadata: dict | None = None)
     raise ValueError("session_id must be a non-empty string")
   logger.info(f"respond_to_text invoked for session_id={session_id}")
 
+  original_message = message
   normalized_metadata: Optional[Dict[str, Any]] = None
   if metadata:
     if isinstance(metadata, dict):
@@ -131,18 +291,9 @@ def respond_to_text(message: str, session_id: str, metadata: dict | None = None)
   auto_search = _should_run_auto_search(message, normalized_metadata)
   search_results_raw: str | None = None
   search_results_payload: Any | None = None
+  agent_message = message
   if auto_search:
-    region_hint = None
-    if normalized_metadata:
-      region_hint = normalized_metadata.get("region") or normalized_metadata.get("location_region")
-    try:
-      search_results_raw = search_offerings(message, region=region_hint)
-      try:
-        search_results_payload = json.loads(search_results_raw)
-      except json.JSONDecodeError:
-        search_results_payload = None
-    except Exception as e:
-      logger.warning(f"search_offerings failed; continuing without results: {e}")
+    search_results_raw, search_results_payload = _execute_search(message, normalized_metadata)
 
     if search_results_payload is not None:
       if normalized_metadata is None:
@@ -154,9 +305,22 @@ def respond_to_text(message: str, session_id: str, metadata: dict | None = None)
       normalized_metadata["search_results_raw"] = search_results_raw
 
     if search_results_raw:
-      message = f"{message.rstrip()}\n\n[Search Results]\n{search_results_raw}"
+      agent_message = f"{agent_message.rstrip()}\n\n[Search Results]\n{search_results_raw}"
 
   metadata_for_agent = normalized_metadata if normalized_metadata else None
+
+  auto_builder = _should_run_auto_builder(original_message, normalized_metadata)
+  builder_payload_raw: str | None = None
+  builder_payload: Any | None = None
+  if auto_builder:
+    builder_payload_raw, builder_payload = _execute_builder(original_message, normalized_metadata)
+    if builder_payload is not None:
+      if normalized_metadata is None:
+        normalized_metadata = {}
+      normalized_metadata["builder_payload"] = builder_payload
+    if builder_payload_raw:
+      agent_message = f"{agent_message.rstrip()}\n\n[Bespoke Draft]\n{builder_payload_raw}"
+    metadata_for_agent = normalized_metadata if normalized_metadata else None
 
   result = None
   # Try common method names in order
@@ -166,12 +330,12 @@ def respond_to_text(message: str, session_id: str, metadata: dict | None = None)
       if callable(method):
         # Try several signatures with session context, then minimal fallbacks
         attempts = [
-          ((message,), {"session_id": session_id, "metadata": metadata_for_agent}),
-          ((), {"user_message": message, "session_id": session_id, "metadata": metadata_for_agent}),
-          ((), {"input": message, "session_id": session_id, "metadata": metadata_for_agent}),
-          ((message,), {}),
-          ((), {"user_message": message}),
-          ((), {"input": message}),
+          ((agent_message,), {"session_id": session_id, "metadata": metadata_for_agent}),
+          ((), {"user_message": agent_message, "session_id": session_id, "metadata": metadata_for_agent}),
+          ((), {"input": agent_message, "session_id": session_id, "metadata": metadata_for_agent}),
+          ((agent_message,), {}),
+          ((), {"user_message": agent_message}),
+          ((), {"input": agent_message}),
         ]
         for args, kwargs in attempts:
           try:
@@ -204,7 +368,7 @@ def respond_to_text(message: str, session_id: str, metadata: dict | None = None)
         model=model.model,  # use same configured model name
         messages=[
           {"role": "system", "content": system_content},
-          {"role": "user", "content": message},
+          {"role": "user", "content": agent_message},
         ],
         temperature=model.temperature if hasattr(model, "temperature") else 0.1,
       )
@@ -215,25 +379,37 @@ def respond_to_text(message: str, session_id: str, metadata: dict | None = None)
       raise TypeError("Agent cannot be invoked and LiteLLM fallback failed")
 
   # Normalize to dict
+  response_dict: Optional[Dict[str, Any]] = None
   if isinstance(result, str):
     try:
-      return json.loads(result)
+      response_dict = json.loads(result)
     except Exception as e:
       logger.error(f"Agent returned non-JSON string: {e}; value={result[:200]}")
       raise
   elif isinstance(result, dict):
-    return result
+    response_dict = result
   else:
     # Attempt to convert to dict via .model_dump() or .dict()
     try:
-      return result.model_dump()  # pydantic v2 style
+      response_dict = result.model_dump()  # pydantic v2 style
     except Exception:
       pass
-    try:
-      return result.dict()  # pydantic v1 style
-    except Exception:
-      pass
-    raise TypeError(f"Unexpected agent result type: {type(result)}")
+    if response_dict is None:
+      try:
+        response_dict = result.dict()  # pydantic v1 style
+      except Exception:
+        pass
+    if response_dict is None:
+      raise TypeError(f"Unexpected agent result type: {type(result)}")
+
+  return _enforce_response_contract(
+    response_dict,
+    search_results_payload,
+    original_message,
+    normalized_metadata,
+    auto_builder,
+    builder_payload,
+  )
 
 
 # EXAMPLES (DO):
