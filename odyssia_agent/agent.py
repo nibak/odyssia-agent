@@ -1,6 +1,8 @@
 
 import os
 import logging
+import json
+from typing import Any, Dict, Optional
 from dotenv import load_dotenv
 
 from google.adk.agents.llm_agent import LlmAgent
@@ -55,6 +57,54 @@ if os.getenv("LITELLM_DEBUG", "0") in {"1", "true", "True"}:
     logger.warning(f"Failed to enable LiteLLM debug: {e}")
 
 
+_BESPOKE_KEYWORDS = (
+  "bespoke",
+  "builder",
+  "build a package",
+  "build package",
+  "custom package",
+  "custom itinerary",
+  "draft package",
+  "start a package",
+)
+
+_SEARCH_KEYWORDS = (
+  "recommend",
+  "recommendation",
+  "recommendations",
+  "ideas",
+  "activities",
+  "things to do",
+  "what to do",
+  "show me",
+  "find",
+  "suggest",
+  "suggestions",
+  "experiences",
+  "tours",
+  "itinerary",
+  "plan",
+)
+
+
+def _should_run_auto_search(message: str, metadata: Optional[Dict[str, Any]]) -> bool:
+  """Determine whether to pre-run search_offerings for the user message."""
+  if metadata:
+    if metadata.get("skip_auto_search"):
+      return False
+    if metadata.get("force_auto_search"):
+      return True
+    intent = str(metadata.get("intent", "")).lower()
+    if intent in {"bespoke_builder", "builder_only", "bespoke_only", "custom_builder"}:
+      return False
+    if intent in {"search", "recommendation", "package_recommendation"}:
+      return True
+  text = message.lower()
+  if any(keyword in text for keyword in _BESPOKE_KEYWORDS):
+    return False
+  return any(keyword in text for keyword in _SEARCH_KEYWORDS)
+
+
 def respond_to_text(message: str, session_id: str, metadata: dict | None = None):
   """Invoke the root agent with a user message and return parsed JSON.
 
@@ -71,6 +121,43 @@ def respond_to_text(message: str, session_id: str, metadata: dict | None = None)
     raise ValueError("session_id must be a non-empty string")
   logger.info(f"respond_to_text invoked for session_id={session_id}")
 
+  normalized_metadata: Optional[Dict[str, Any]] = None
+  if metadata:
+    if isinstance(metadata, dict):
+      normalized_metadata = dict(metadata)
+    else:
+      logger.warning(f"metadata must be a dict; received {type(metadata)}. Ignoring provided metadata.")
+
+  auto_search = _should_run_auto_search(message, normalized_metadata)
+  search_results_raw: str | None = None
+  search_results_payload: Any | None = None
+  if auto_search:
+    region_hint = None
+    if normalized_metadata:
+      region_hint = normalized_metadata.get("region") or normalized_metadata.get("location_region")
+    try:
+      search_results_raw = search_offerings(message, region=region_hint)
+      try:
+        search_results_payload = json.loads(search_results_raw)
+      except json.JSONDecodeError:
+        search_results_payload = None
+    except Exception as e:
+      logger.warning(f"search_offerings failed; continuing without results: {e}")
+
+    if search_results_payload is not None:
+      if normalized_metadata is None:
+        normalized_metadata = {}
+      normalized_metadata["search_results"] = search_results_payload
+    elif search_results_raw is not None:
+      if normalized_metadata is None:
+        normalized_metadata = {}
+      normalized_metadata["search_results_raw"] = search_results_raw
+
+    if search_results_raw:
+      message = f"{message.rstrip()}\n\n[Search Results]\n{search_results_raw}"
+
+  metadata_for_agent = normalized_metadata if normalized_metadata else None
+
   result = None
   # Try common method names in order
   for method_name in ("respond", "run", "chat"):
@@ -79,9 +166,9 @@ def respond_to_text(message: str, session_id: str, metadata: dict | None = None)
       if callable(method):
         # Try several signatures with session context, then minimal fallbacks
         attempts = [
-          ((message,), {"session_id": session_id, "metadata": metadata}),
-          ((), {"user_message": message, "session_id": session_id, "metadata": metadata}),
-          ((), {"input": message, "session_id": session_id, "metadata": metadata}),
+          ((message,), {"session_id": session_id, "metadata": metadata_for_agent}),
+          ((), {"user_message": message, "session_id": session_id, "metadata": metadata_for_agent}),
+          ((), {"input": message, "session_id": session_id, "metadata": metadata_for_agent}),
           ((message,), {}),
           ((), {"user_message": message}),
           ((), {"input": message}),
@@ -103,14 +190,13 @@ def respond_to_text(message: str, session_id: str, metadata: dict | None = None)
     logger.warning("No compatible invocation method found on root_agent (tried respond/run/chat). Falling back to LiteLLM.")
     # Fallback: use LiteLLM directly with system instruction and user message
     try:
-      import json as _json
       # Inject session context into system message to preserve conversation mapping
       session_lines = [f"Session-ID: {session_id}"]
-      if metadata:
+      if metadata_for_agent:
         try:
-          session_lines.append(f"Session-Metadata: { _json.dumps(metadata, ensure_ascii=False) }")
+          session_lines.append(f"Session-Metadata: { json.dumps(metadata_for_agent, ensure_ascii=False) }")
         except Exception:
-          session_lines.append(f"Session-Metadata: {metadata}")
+          session_lines.append(f"Session-Metadata: {metadata_for_agent}")
       system_content = (instruction_text or "").strip()
       if session_lines:
         system_content = (system_content + "\n\n" + "\n".join(session_lines)).strip()
@@ -123,14 +209,13 @@ def respond_to_text(message: str, session_id: str, metadata: dict | None = None)
         temperature=model.temperature if hasattr(model, "temperature") else 0.1,
       )
       content = llm_result.choices[0].message["content"]
-      return _json.loads(content)
+      result = json.loads(content)
     except Exception as e:
       logger.error(f"LiteLLM fallback failed: {e}")
       raise TypeError("Agent cannot be invoked and LiteLLM fallback failed")
 
   # Normalize to dict
   if isinstance(result, str):
-    import json
     try:
       return json.loads(result)
     except Exception as e:

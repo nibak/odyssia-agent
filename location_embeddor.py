@@ -157,12 +157,27 @@ class LocationEmbedder:
             text_parts.append(f"Description: {offering['description']}")
         if offering.get('price'):
             text_parts.append(f"Price: ${offering['price']}")
+        if offering.get('pricingType'):
+            text_parts.append(f"Pricing Type: {offering['pricingType']}")
+        if offering.get('duration'):
+            text_parts.append(f"Duration Minutes: {offering['duration']}")
             
         # Location context
         text_parts.append(f"Location: {location.get('name', '')}")
         text_parts.append(f"Region: {location.get('region', '')}")
+        if location.get('type'):
+            text_parts.append(f"Location Type: {location['type']}")
+        if location.get('streetAddress'):
+            text_parts.append(f"Address: {location['streetAddress']}")
+
+        location_description_parts = []
         if location.get('shortDescription'):
-            text_parts.append(f"Location Summary: {location['shortDescription']}")
+            location_description_parts.append(location['shortDescription'])
+        if location.get('description'):
+            location_description_parts.append(location['description'])
+
+        if location_description_parts:
+            text_parts.append(f"Location Summary: {' '.join(location_description_parts)}")
             
         return " | ".join(text_parts)
     
@@ -181,10 +196,16 @@ class LocationEmbedder:
     def prepare_location_metadata(self, location: Dict[str, Any]) -> Dict[str, Any]:
         """Prepare metadata for Pinecone"""
         
+        location_id = location.get('id')
+        if not location_id:
+            raise ValueError("Location record missing 'id' field; cannot prepare metadata")
+
         # Basic location metadata
         metadata = {
             'record_type': 'location',
-            'location_id': location['id'],
+            'id': location_id,
+            'location_id': location_id,
+            'locationId': location_id,
             'name': location.get('name', ''),
             'type': location.get('type', ''),
             'description': location.get('description', ''),
@@ -226,20 +247,33 @@ class LocationEmbedder:
 
     def prepare_offering_metadata(self, offering: Dict[str, Any], location: Dict[str, Any]) -> Dict[str, Any]:
         """Prepare metadata for Pinecone for an offering"""
+        location_description_parts = []
+        if location.get('description'):
+            location_description_parts.append(location['description'])
+        if location.get('shortDescription'):
+            location_description_parts.append(location['shortDescription'])
+        location_description = " ".join(location_description_parts).strip()
         
         metadata = {
             'record_type': 'offering',
+            'id': offering.get('id'),
             'offering_id': offering.get('id'),
             'name': offering.get('name', ''),
+            'offeringName': offering.get('name', ''),
             'description': offering.get('description', ''),
+            'offering_description': offering.get('description', ''),
             'category': offering.get('category', ''),
             'price': offering.get('price'),
             'duration': offering.get('duration'),
             'pricing_type': offering.get('pricingType', ''),
+            'pricingType': offering.get('pricingType', ''),
             
             # Link to location
             'location_id': location.get('id'),
+            'locationId': location.get('id'),
+            'locationid': location.get('id'),
             'location_name': location.get('name', ''),
+            'location_description': location_description,
             'location_region': location.get('region', ''),
             'location_type': location.get('type', ''),
             'location_photo': location.get('locationPhoto', [{}])[0].get('photoUrl', '') if location.get('locationPhoto') else ''
@@ -306,7 +340,7 @@ class LocationEmbedder:
         """Main processing function"""
         try:
             # Delete all existing vectors first
-            # self.delete_all_vectors()
+            self.delete_all_vectors()
             
             # Delete all existing vectors first (unless skipped)
             # if not skip_delete:
@@ -322,39 +356,18 @@ class LocationEmbedder:
             vectors_data = []
             
             for i, location in enumerate(locations, 1):
-                try:
-                    location_id = location.get('id')
-                    location_name = location.get('name', 'Unknown')
-                    
-                    logger.info(f"Processing location {i}/{len(locations)}: {location_name} (ID: {location_id})")
-                    
-                    # Create embedding text
-                    embedding_text = self.create_location_embedding_text(location)
-                    
-                    # Create embedding
-                    embedding = self.create_embedding(embedding_text)
-                    
-                    # Prepare metadata
-                    metadata = self.prepare_location_metadata(location)
-                    
-                    # Create vector data for Pinecone
-                    vector_data = {
-                        'id': f"location_{location_id}",
-                        'values': embedding,
-                        'metadata': metadata
-                    }
-                    
-                    vectors_data.append(vector_data)
-                    
-                    # Small delay to avoid rate limiting
-                    time.sleep(0.1)
-                    
-                except Exception as e:
-                    logger.error(f"Error processing location {location.get('id', 'unknown')}: {e}")
+                location_id = location.get('id')
+                if not location_id:
+                    logger.error("Skipping location without id: %s", location)
                     continue
-                
-                # Process Offerings
+                location_name = location.get('name', 'Unknown')
+                logger.info(f"Processing location {i}/{len(locations)}: {location_name} (ID: {location_id})")
+
                 offerings = location.get('offerings', [])
+                if not offerings:
+                    logger.warning(f"No offerings found for location {location_name} (ID: {location_id}), skipping")
+                    continue
+
                 for offering in offerings:
                     try:
                         offering_id = offering.get('id')
@@ -370,6 +383,17 @@ class LocationEmbedder:
                         
                         # Prepare metadata
                         metadata = self.prepare_offering_metadata(offering, location)
+                        location_metadata = self.prepare_location_metadata(location)
+
+                        # Pinecone only supports scalars or list[str] in metadata, so
+                        # flatten the location metadata with a prefix for clarity.
+                        for key, value in location_metadata.items():
+                            prefixed_key = f"location_{key}"
+                            if isinstance(value, list):
+                                value = [str(item) for item in value]
+                            elif isinstance(value, (dict, set, tuple)):
+                                value = str(value)
+                            metadata[prefixed_key] = value
                         
                         # Create vector data for Pinecone
                         vector_data = {

@@ -89,9 +89,23 @@ class OfferingSearcher:
             
             offerings = []
             for match in results['matches']:
+                metadata = match.get('metadata')
+                if not metadata:
+                    continue
+
                 offerings.append({
-                    'score': match['score'],
-                    **match['metadata']
+                    'score': match.get('score'),
+                    'id': metadata.get('id') or metadata.get('offering_id'),
+                    'title': metadata.get('name') or metadata.get('offeringName'),
+                    'description': metadata.get('description') or metadata.get('offering_description'),
+                    'locationId': metadata.get('locationId') or metadata.get('location_id'),
+                    'locationName': metadata.get('location_name'),
+                    'category': metadata.get('location_attraction_name'),
+                    'duration': metadata.get('duration'),
+                    'price': metadata.get('price'),
+                    'currency': metadata.get('currency'),
+                    'provider': metadata.get('provider'),
+                    'imageUrl': metadata.get('location_photo')
                 })
                 
             return offerings
@@ -135,6 +149,7 @@ def search_offerings(query: str, region: str = None) -> str:
         
     results = searcher.search(query, limit=5, filters=filters)
     
+    logger.info("Search results: " + json.dumps(results, indent=2))
     return json.dumps(results, indent=2)
 
 
