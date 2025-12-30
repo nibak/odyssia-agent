@@ -312,7 +312,186 @@ def _enforce_response_contract(
       if finalized.get("payload") is None and builder_payload is not None:
         finalized["payload"] = builder_payload
 
-  return finalized
+  return _normalize_response_schema(finalized)
+
+
+def _normalize_response_schema(response: Dict[str, Any]) -> Dict[str, Any]:
+  if not isinstance(response, dict):
+    return response
+  payload = response.get("payload")
+  if isinstance(payload, dict):
+    if payload.get("currentDraft"):
+      response["payload"] = _normalize_bespoke_block(payload)
+    elif isinstance(payload.get("builder"), dict):
+      payload["builder"] = _normalize_bespoke_block(payload["builder"])
+  return response
+
+
+def _normalize_bespoke_block(block: Dict[str, Any]) -> Dict[str, Any]:
+  normalized = dict(block)
+  draft = dict(normalized.get("currentDraft") or {})
+
+  def pop_alias(source: Dict[str, Any], *keys: str, accept: Optional[Any] = None):
+    for key in keys:
+      if key in source:
+        value = source[key]
+        if accept and not accept(value):
+          continue
+        return source.pop(key)
+    return None
+
+  location = draft.get("location")
+  if not isinstance(location, dict):
+    location = {}
+  loc_id = pop_alias(draft, "location_id", "locationId", accept=lambda v: isinstance(v, (str, int)))
+  if loc_id and not location.get("id"):
+    location["id"] = loc_id
+  loc_name = pop_alias(draft, "location_name", "locationName", accept=lambda v: isinstance(v, str))
+  if not loc_name:
+    loc_name = pop_alias(draft, "operator", "provider", accept=lambda v: isinstance(v, str))
+  if not loc_name:
+    loc_name = pop_alias(draft, "location", accept=lambda v: isinstance(v, str))
+  if loc_name and not location.get("name"):
+    location["name"] = loc_name
+  loc_region = pop_alias(draft, "region", "destination", accept=lambda v: isinstance(v, str))
+  if loc_region and not location.get("region"):
+    location["region"] = loc_region
+  loc_desc = pop_alias(draft, "location_description", accept=lambda v: isinstance(v, str))
+  if loc_desc and not location.get("description"):
+    location["description"] = loc_desc
+  image_url = pop_alias(draft, "image_url", "imageUrl", "photo", "photoUrl", accept=lambda v: isinstance(v, str))
+  if image_url and not location.get("imageUrl"):
+    location["imageUrl"] = image_url
+  if location:
+    draft["location"] = location
+
+  draft.setdefault("selectedOfferings", [])
+  draft["businessCapabilities"] = _coerce_string_list(
+    draft.get("businessCapabilities") or draft.get("capabilities") or []
+  )
+
+  requests_value = draft.get("specialRequests")
+  if requests_value is None:
+    requests_value = draft.get("special_requests")
+  draft["specialRequests"] = _coerce_special_requests(requests_value)
+
+  preferences = draft.get("preferences")
+  if not isinstance(preferences, dict):
+    preferences = {}
+  budget = pop_alias(draft, "budget")
+  if budget and not preferences.get("budget"):
+    preferences["budget"] = budget
+  guests = pop_alias(draft, "participants", "guests", "party_size")
+  count = _coerce_positive_int(guests)
+  if count is not None:
+    preferences["participants"] = count
+  interests = pop_alias(draft, "interests")
+  if interests is not None and not preferences.get("interests"):
+    preferences["interests"] = _coerce_string_list(interests)
+  if "interests" not in preferences:
+    preferences["interests"] = []
+  draft["preferences"] = preferences
+
+  if "summary" not in draft:
+    draft["summary"] = pop_alias(draft, "description", "summary") or normalized.get("summary") or ""
+
+  if "totalPriceEstimate" not in draft or not isinstance(draft.get("totalPriceEstimate"), dict):
+    draft["totalPriceEstimate"] = {"amount": 0, "currency": "USD", "isEstimate": True}
+
+  if not draft.get("id"):
+    draft["id"] = f"enquiry_{draft.get('location', {}).get('id') or 'custom'}"
+  if not draft.get("name"):
+    loc_name_final = draft.get("location", {}).get("name")
+    draft["name"] = f"Bespoke enquiry with {loc_name_final}" if loc_name_final else "Bespoke enquiry"
+
+  normalized["currentDraft"] = draft
+  normalized["status"] = str(normalized.get("status") or "enquiry")
+
+  enquiry_block = normalized.get("enquiry")
+  if isinstance(enquiry_block, dict):
+    enquiry = dict(enquiry_block)
+    enquiry_capabilities = enquiry.get("businessCapabilities") or enquiry.get("capabilities")
+    enquiry["businessCapabilities"] = _coerce_string_list(enquiry_capabilities)
+    enquiry_requests = enquiry.get("specialRequests") or enquiry.get("special_requests")
+    enquiry["specialRequests"] = _coerce_special_requests(enquiry_requests)
+    operator_block = enquiry.get("operator")
+    if operator_block is None:
+      operator_name = draft.get("location", {}).get("name") or pop_alias(enquiry, "operator_name")
+      enquiry["operator"] = {"name": operator_name} if operator_name else {"name": "Preferred Operator"}
+    elif isinstance(operator_block, str):
+      enquiry["operator"] = {"name": operator_block}
+    normalized["enquiry"] = enquiry
+
+  return normalized
+
+
+def _coerce_string_list(value: Any) -> List[str]:
+  if isinstance(value, list):
+    items: List[str] = []
+    for entry in value:
+      if isinstance(entry, str):
+        text = entry.strip()
+        if text:
+          items.append(text)
+      elif isinstance(entry, dict):
+        desc = entry.get("description") or entry.get("name") or ""
+        desc = desc.strip() if isinstance(desc, str) else ""
+        if desc:
+          items.append(desc)
+      else:
+        text = str(entry).strip()
+        if text:
+          items.append(text)
+    return items
+  if isinstance(value, str):
+    text = value.strip()
+    if not text:
+      return []
+    parts = [segment.strip() for segment in re.split(r"[;,\n]+", text) if segment.strip()]
+    return parts or [text]
+  return []
+
+
+def _coerce_special_requests(value: Any) -> List[Dict[str, Any]]:
+  requests: List[Dict[str, Any]] = []
+  if isinstance(value, list):
+    for idx, entry in enumerate(value, start=1):
+      if isinstance(entry, dict):
+        desc = entry.get("description") or entry.get("text")
+        if not desc and isinstance(entry.get("value"), str):
+          desc = entry["value"]
+        desc = desc.strip() if isinstance(desc, str) else ""
+        if not desc:
+          continue
+        requests.append({
+          "id": entry.get("id") or f"req_{idx}",
+          "description": desc,
+          "status": entry.get("status") or "pending",
+        })
+      elif isinstance(entry, str):
+        text = entry.strip()
+        if text:
+          requests.append({"id": f"req_{idx}", "description": text, "status": "pending"})
+      else:
+        text = str(entry).strip()
+        if text:
+          requests.append({"id": f"req_{idx}", "description": text, "status": "pending"})
+    return requests
+  if isinstance(value, str):
+    text = value.strip()
+    if text:
+      requests.append({"id": "req_1", "description": text, "status": "pending"})
+  return requests
+
+
+def _coerce_positive_int(value: Any) -> Optional[int]:
+  if isinstance(value, int):
+    return value if value > 0 else None
+  if isinstance(value, str):
+    text = value.strip()
+    if text.isdigit():
+      return int(text)
+  return None
 
 
 def respond_to_text(
