@@ -149,7 +149,6 @@ def search_offerings(query: str, region: str = None) -> str:
         
     results = searcher.search(query, limit=5, filters=filters)
     
-    logger.info("Search results: " + json.dumps(results, indent=2))
     return json.dumps(results, indent=2)
 
 

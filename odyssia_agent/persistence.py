@@ -73,11 +73,11 @@ def _ensure_session_record(session_id: str, user_id: Optional[str]) -> None:
             conn.execute(
                 text(
                     """
-                    INSERT INTO agent.sessions (id, user_id, status, created_at, last_activity_at)
+                    INSERT INTO agent.odyssia_sessions (id, user_id, status, created_at, last_activity_at)
                     VALUES (:id, :user_id, 'active', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
                     ON CONFLICT (id)
                     DO UPDATE SET
-                        user_id = COALESCE(EXCLUDED.user_id, agent.sessions.user_id),
+                        user_id = COALESCE(EXCLUDED.user_id, agent.odyssia_sessions.user_id),
                         last_activity_at = CURRENT_TIMESTAMP
                     """
                 ),
@@ -88,7 +88,7 @@ def _ensure_session_record(session_id: str, user_id: Optional[str]) -> None:
 
 
 def ensure_session(session_id: str, user_id: Optional[str]) -> None:
-    """Ensure a row exists in the sessions table before message inserts."""
+    """Ensure a row exists in the odyssia_sessions table before message inserts."""
     _ensure_session_record(session_id, user_id)
 
 

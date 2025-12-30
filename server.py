@@ -2,6 +2,7 @@ from typing import Optional, Any, Dict, List
 import os
 import json
 import logging
+from uuid import UUID
 
 from fastapi import FastAPI, HTTPException, Header
 from fastapi.responses import JSONResponse
@@ -41,7 +42,10 @@ def _resolve_session_id(session_id: Optional[str]) -> str:
     candidate = session_id.strip()
     if not candidate:
         raise ValueError("session_id cannot be blank")
-    return candidate
+    try:
+        return str(UUID(candidate))
+    except ValueError as exc:
+        raise ValueError("session_id must be a valid UUID") from exc
 
 
 def _require_user_id(user_id: Optional[str]) -> str:
