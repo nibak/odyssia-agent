@@ -131,6 +131,7 @@ def _should_run_auto_search(message: str, metadata: Optional[Dict[str, Any]]) ->
 
 
 def _should_run_auto_builder(message: str, metadata: Optional[Dict[str, Any]]) -> bool:
+  location_hint = None
   if metadata:
     if metadata.get("skip_auto_builder"):
       return False
@@ -141,8 +142,35 @@ def _should_run_auto_builder(message: str, metadata: Optional[Dict[str, Any]]) -
       return True
     if intent in {"search", "recommendation", "package_recommendation"}:
       return False
+  location_hint = _extract_location_hint(message, metadata)
+  has_location_context = bool(location_hint) or _metadata_has_location(metadata)
+  if not has_location_context:
+    return False
   text = message.lower()
   return any(keyword in text for keyword in _BESPOKE_KEYWORDS)
+
+
+def _metadata_has_location(metadata: Optional[Dict[str, Any]]) -> bool:
+  if not metadata:
+    return False
+  keys = (
+    "location_id",
+    "locationId",
+    "location_name",
+    "location",
+    "region",
+    "destination",
+    "location_region",
+  )
+  for key in keys:
+    val = metadata.get(key)
+    if isinstance(val, str) and val.strip():
+      return True
+    if isinstance(val, dict):
+      name = val.get("name")
+      if isinstance(name, str) and name.strip():
+        return True
+  return False
 
 
 def _extract_location_hint(message: str, metadata: Optional[Dict[str, Any]]) -> Optional[str]:
@@ -164,8 +192,14 @@ def _extract_location_hint(message: str, metadata: Optional[Dict[str, Any]]) -> 
       if candidate:
         return candidate
   stripped = message.strip()
-  if 0 < len(stripped) <= 60 and len(stripped.split()) <= 6:
-    return stripped
+  cleaned = re.sub(r"\b(bespoke|package|experience|itinerary|tour|trip|draft|builder)\b.*$", "", stripped, flags=re.IGNORECASE).strip()
+  if not cleaned:
+    return None
+  tokens = cleaned.split()
+  if 0 < len(tokens) <= 5:
+    capitalized = sum(1 for token in tokens if token[:1].isalpha() and token[:1].isupper())
+    if capitalized >= max(1, len(tokens) - 1):
+      return cleaned
   return None
 
 
