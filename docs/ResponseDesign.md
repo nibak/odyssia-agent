@@ -10,7 +10,11 @@ Every response from the Agent to the UI should follow a standard envelope:
 interface AgentResponse {
   id: string;
   timestamp: string;
-  type: 'text' | 'package_recommendation' | 'bespoke_builder' | 'bespoke_iteration';
+  type:
+    | "text"
+    | "package_recommendation"
+    | "bespoke_builder"
+    | "bespoke_iteration";
   message: string; // The conversational text from the agent
   payload: PackageRecommendationPayload | BespokeBuilderPayload | null;
   suggestedActions: Action[]; // Quick reply buttons or actions
@@ -19,7 +23,7 @@ interface AgentResponse {
 interface Action {
   label: string;
   value: string; // The value to send back to the agent if clicked
-  type: 'button' | 'link';
+  type: "button" | "link";
 }
 ```
 
@@ -58,7 +62,7 @@ Used when the user is building a custom package for a specific winery or wine re
 
 ```typescript
 interface BespokeBuilderPayload {
-  status: 'draft' | 'review' | 'finalized';
+  status: 'draft' | 'review' | 'finalized' | 'enquiry';
   currentDraft: BespokePackage;
   modifications?: {
     // Highlights what changed in this iteration
@@ -71,6 +75,7 @@ interface BespokeBuilderPayload {
     name: string; // e.g., "Tastings", "Tours", "Dining"
     offerings: Offering[];
   }[];
+  enquiry?: EnquirySummary;
 }
 
 interface BespokePackage {
@@ -87,6 +92,8 @@ interface BespokePackage {
     currency: string;
     isEstimate: boolean; // Explicitly flag if this is just an estimate
   };
+  summary?: string; // short enquiry summary when status === 'enquiry'
+  businessCapabilities?: string[]; // human-readable services pulled from bespoke variables
   // The specific items selected for this package
   selectedOfferings: Offering[];
   // Special requests made by the user (may or may not be offered by the business)
@@ -116,8 +123,27 @@ interface SpecialRequest {
   id: string;
   description: string; // e.g., "Meet the winemaker", "Vegan cheese pairing"
   // Status tracks if the request is acknowledged or feasible
-  status: 'pending' | 'acknowledged' | 'unavailable'; 
+  status: 'pending' | 'acknowledged' | 'unavailable';
 }
+
+interface EnquirySummary {
+  title: string; // e.g., "Bespoke enquiry with Appellation Wine Tours"
+  summary: string; // short narrative shown at the top of the enquiry card
+  operator: {
+    name: string;
+    reason?: string; // why this operator was selected
+    hasBespoke?: boolean;
+  };
+  businessCapabilities: string[]; // list of services they already provide
+  matchedRequests?: string[]; // subset of the user's requests already covered
+  specialRequests: SpecialRequest[]; // unresolved asks requiring follow-up
+}
+
+When `status === 'enquiry'`, the UI should prioritize the `enquiry` object to
+render a lightweight card (title, short narrative, operator context, "what they
+can do" bullets, and special requests that require manual confirmation) before
+falling back to the richer builder UI. This mirrors the bespoke enquiry mockup
+shared in design reviews.
 ```
 
 ## JSON Examples
@@ -140,14 +166,22 @@ interface SpecialRequest {
         "imageUrl": "https://example.com/medoc-vineyard.jpg",
         "price": { "amount": 1500, "currency": "EUR" },
         "duration": { "days": 3, "nights": 2 },
-        "highlights": ["Château Margaux Visit", "Private Driver", "Gourmet Lunch"],
+        "highlights": [
+          "Château Margaux Visit",
+          "Private Driver",
+          "Gourmet Lunch"
+        ],
         "rating": 4.9,
         "tags": ["Luxury", "Red Wine", "History"]
       }
     ]
   },
   "suggestedActions": [
-    { "label": "I want to build my own", "value": "start_bespoke_bordeaux", "type": "button" }
+    {
+      "label": "I want to build my own",
+      "value": "start_bespoke_bordeaux",
+      "type": "button"
+    }
   ]
 }
 ```
@@ -173,7 +207,11 @@ interface SpecialRequest {
         "description": "A hillside estate known for its volcanic soil and premium reds.",
         "imageUrl": "https://example.com/domaine-odyssia.jpg"
       },
-      "totalPriceEstimate": { "amount": 0, "currency": "USD", "isEstimate": true },
+      "totalPriceEstimate": {
+        "amount": 0,
+        "currency": "USD",
+        "isEstimate": true
+      },
       "preferences": {
         "budget": "luxury",
         "participants": 4,
@@ -220,8 +258,101 @@ interface SpecialRequest {
     ]
   },
   "suggestedActions": [
-    { "label": "Select Reserve Flight", "value": "add_offering_tasting_reserve", "type": "button" },
-    { "label": "Select Cave Tour", "value": "add_offering_tour_cave", "type": "button" }
+    {
+      "label": "Select Reserve Flight",
+      "value": "add_offering_tasting_reserve",
+      "type": "button"
+    },
+    {
+      "label": "Select Cave Tour",
+      "value": "add_offering_tour_cave",
+      "type": "button"
+    }
+  ]
+}
+```
+
+### 2b. Bespoke Enquiry Response (Operator Card)
+
+Used when the agent needs to summarize an enquiry instead of constructing a
+full builder flow. Mirrors the design mock that highlights the operator, a
+short justification, what the operator can do, and which requests still need
+manual confirmation.
+
+```json
+{
+  "id": "resp_enquiry_202",
+  "timestamp": "2023-10-27T10:06:00Z",
+  "type": "bespoke_builder",
+  "message": "Your request is best handled as a bespoke enquiry. I've outlined what Appellation Wine Tours can cover and flagged the items that need confirmation.",
+  "payload": {
+    "status": "enquiry",
+    "currentDraft": {
+      "id": "enquiry_loc_appellation",
+      "name": "Bespoke enquiry with Appellation Wine Tours",
+      "location": {
+        "id": "loc_appellation",
+        "name": "Appellation Wine Tours",
+        "description": "Bespoke Hawke's Bay itineraries with private vineyard access.",
+        "imageUrl": "https://example.com/hawkes-bay.jpg"
+      },
+      "summary": "Your request will be sent to Appellation Wine Tours for 4 guests. Budget preference: luxury. Key priorities: helicopter arrival, vineyard privacy, flexible tasting pace.",
+      "businessCapabilities": [
+        "Helicopter arrival coordination",
+        "Private cellar and vineyard access",
+        "Guided tasting programs tailored to preference",
+        "Flexible dietary menus"
+      ],
+      "totalPriceEstimate": {
+        "amount": 0,
+        "currency": "NZD",
+        "isEstimate": true
+      },
+      "selectedOfferings": [],
+      "specialRequests": [
+        {
+          "id": "req_1",
+          "description": "Michelin-level picnic setup",
+          "status": "pending"
+        }
+      ],
+      "preferences": {
+        "budget": "luxury",
+        "participants": 4,
+        "interests": ["helicopter arrival", "private vineyard", "food pairing"]
+      }
+    },
+    "availableCategories": [],
+    "enquiry": {
+      "title": "Bespoke enquiry with Appellation Wine Tours",
+      "summary": "Your request will be sent to Appellation Wine Tours for 4 guests...",
+      "operator": {
+        "name": "Appellation Wine Tours",
+        "reason": "They already support helicopter arrival, private vineyard access, and flexible pacing.",
+        "hasBespoke": true
+      },
+      "businessCapabilities": [
+        "Helicopter arrival coordination",
+        "Private cellar and vineyard access",
+        "Guided tasting programs tailored to preference",
+        "Flexible dietary menus"
+      ],
+      "matchedRequests": [
+        "Helicopter arrival coordination",
+        "Private cellar and vineyard access"
+      ],
+      "specialRequests": [
+        {
+          "id": "req_1",
+          "description": "Michelin-level picnic setup",
+          "status": "pending"
+        }
+      ]
+    }
+  },
+  "suggestedActions": [
+    { "label": "Send enquiry", "value": "confirm_enquiry", "type": "button" },
+    { "label": "Revise brief", "value": "update_enquiry", "type": "button" }
   ]
 }
 ```
@@ -247,7 +378,11 @@ interface SpecialRequest {
         "description": "A hillside estate known for its volcanic soil and premium reds.",
         "imageUrl": "https://example.com/domaine-odyssia.jpg"
       },
-      "totalPriceEstimate": { "amount": 480, "currency": "USD", "isEstimate": true },
+      "totalPriceEstimate": {
+        "amount": 480,
+        "currency": "USD",
+        "isEstimate": true
+      },
       "preferences": {
         "budget": "luxury",
         "participants": 4,
@@ -277,14 +412,22 @@ interface SpecialRequest {
       ]
     },
     "modifications": {
-      "added": ["Library Vintage Pour", "Special Request: Meet the winemaker", "Special Request: No blue cheese"],
+      "added": [
+        "Library Vintage Pour",
+        "Special Request: Meet the winemaker",
+        "Special Request: No blue cheese"
+      ],
       "removed": [],
       "updated": ["Total Price Estimate"]
     }
   },
   "suggestedActions": [
     { "label": "Add Lunch", "value": "show_dining_options", "type": "button" },
-    { "label": "Finalize Package", "value": "finalize_package", "type": "button" }
+    {
+      "label": "Finalize Package",
+      "value": "finalize_package",
+      "type": "button"
+    }
   ]
 }
 ```

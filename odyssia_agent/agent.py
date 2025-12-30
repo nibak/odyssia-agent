@@ -3,7 +3,7 @@ import os
 import re
 import logging
 import json
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, List
 from dotenv import load_dotenv
 
 from google.adk.agents.llm_agent import LlmAgent
@@ -88,6 +88,23 @@ _SEARCH_KEYWORDS = (
   "plan",
 )
 
+_HISTORY_WINDOW = int(os.getenv("AGENT_HISTORY_WINDOW", "12"))
+
+
+def _format_history(history: Optional[List[Dict[str, str]]]) -> str:
+  if not history:
+    return ""
+  relevant = history[-_HISTORY_WINDOW:]
+  lines = []
+  for turn in relevant:
+    role = (turn.get("role") or "user").lower()
+    label = "Assistant" if role.startswith("assist") else "User"
+    content = str(turn.get("content") or "").strip()
+    if not content:
+      continue
+    lines.append(f"{label}: {content}")
+  return "\n".join(lines)
+
 
 def _slugify(value: str) -> str:
   cleaned = re.sub(r"[^a-z0-9]+", "_", value.strip().lower())
@@ -114,6 +131,7 @@ def _should_run_auto_search(message: str, metadata: Optional[Dict[str, Any]]) ->
 
 
 def _should_run_auto_builder(message: str, metadata: Optional[Dict[str, Any]]) -> bool:
+  location_hint = None
   if metadata:
     if metadata.get("skip_auto_builder"):
       return False
@@ -124,8 +142,35 @@ def _should_run_auto_builder(message: str, metadata: Optional[Dict[str, Any]]) -
       return True
     if intent in {"search", "recommendation", "package_recommendation"}:
       return False
+  location_hint = _extract_location_hint(message, metadata)
+  has_location_context = bool(location_hint) or _metadata_has_location(metadata)
+  if not has_location_context:
+    return False
   text = message.lower()
   return any(keyword in text for keyword in _BESPOKE_KEYWORDS)
+
+
+def _metadata_has_location(metadata: Optional[Dict[str, Any]]) -> bool:
+  if not metadata:
+    return False
+  keys = (
+    "location_id",
+    "locationId",
+    "location_name",
+    "location",
+    "region",
+    "destination",
+    "location_region",
+  )
+  for key in keys:
+    val = metadata.get(key)
+    if isinstance(val, str) and val.strip():
+      return True
+    if isinstance(val, dict):
+      name = val.get("name")
+      if isinstance(name, str) and name.strip():
+        return True
+  return False
 
 
 def _extract_location_hint(message: str, metadata: Optional[Dict[str, Any]]) -> Optional[str]:
@@ -147,8 +192,14 @@ def _extract_location_hint(message: str, metadata: Optional[Dict[str, Any]]) -> 
       if candidate:
         return candidate
   stripped = message.strip()
-  if 0 < len(stripped) <= 60 and len(stripped.split()) <= 6:
-    return stripped
+  cleaned = re.sub(r"\b(bespoke|package|experience|itinerary|tour|trip|draft|builder)\b.*$", "", stripped, flags=re.IGNORECASE).strip()
+  if not cleaned:
+    return None
+  tokens = cleaned.split()
+  if 0 < len(tokens) <= 5:
+    capitalized = sum(1 for token in tokens if token[:1].isalpha() and token[:1].isupper())
+    if capitalized >= max(1, len(tokens) - 1):
+      return cleaned
   return None
 
 
@@ -264,7 +315,12 @@ def _enforce_response_contract(
   return finalized
 
 
-def respond_to_text(message: str, session_id: str, metadata: dict | None = None):
+def respond_to_text(
+  message: str,
+  session_id: str,
+  metadata: dict | None = None,
+  history: Optional[List[Dict[str, str]]] = None,
+):
   """Invoke the root agent with a user message and return parsed JSON.
 
   Includes `session_id` and optional `metadata` when invoking the agent to
@@ -281,6 +337,10 @@ def respond_to_text(message: str, session_id: str, metadata: dict | None = None)
   logger.info(f"respond_to_text invoked for session_id={session_id}")
 
   original_message = message
+  history_text = _format_history(history)
+  agent_message = original_message
+  if history_text:
+    agent_message = f"{history_text}\n\nUser: {original_message.strip()}"
   normalized_metadata: Optional[Dict[str, Any]] = None
   if metadata:
     if isinstance(metadata, dict):
@@ -288,12 +348,11 @@ def respond_to_text(message: str, session_id: str, metadata: dict | None = None)
     else:
       logger.warning(f"metadata must be a dict; received {type(metadata)}. Ignoring provided metadata.")
 
-  auto_search = _should_run_auto_search(message, normalized_metadata)
+  auto_search = _should_run_auto_search(original_message, normalized_metadata)
   search_results_raw: str | None = None
   search_results_payload: Any | None = None
-  agent_message = message
   if auto_search:
-    search_results_raw, search_results_payload = _execute_search(message, normalized_metadata)
+    search_results_raw, search_results_payload = _execute_search(original_message, normalized_metadata)
 
     if search_results_payload is not None:
       if normalized_metadata is None:

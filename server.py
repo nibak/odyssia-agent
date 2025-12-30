@@ -1,10 +1,12 @@
-from typing import Optional, Any, Dict
+from typing import Optional, Any, Dict, List
 import os
+import json
 import logging
+from uuid import UUID
 
 from fastapi import FastAPI, HTTPException, Header
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 # Ensure env is loaded similarly to the agent module
 try:
@@ -15,51 +17,166 @@ except Exception:
 
 from odyssia_agent.agent import respond_to_text
 from odyssia_agent.tools import set_journeymate_bearer
+from odyssia_agent.persistence import get_session_history, record_message, ensure_session
 
 logger = logging.getLogger("odyssia_api")
 
 app = FastAPI(title="Odyssia Agent API", version="0.1.0")
 
 
-class ChatRequest(BaseModel):
-    # Required session identifier to tie requests to a conversation
-    session_id: str
-    message: str
+class AgentRequest(BaseModel):
+    message: str = Field(..., min_length=1)
+    session_id: str = Field(..., min_length=1, description="Existing session identifier")
     metadata: Optional[Dict[str, Any]] = None
+    user_id: str = Field(..., min_length=1)
 
 
 class PromptUpdateRequest(BaseModel):
-    # New prompt content to write to the helper file
-    content: str
-    # replace: overwrite file; append: add to end
-    mode: Optional[str] = "replace"
+    content: str = Field(..., min_length=1)
+    mode: Optional[str] = Field(default="replace", description="replace | append")
+
+
+def _resolve_session_id(session_id: Optional[str]) -> str:
+    if not session_id:
+        raise ValueError("session_id is required")
+    candidate = session_id.strip()
+    if not candidate:
+        raise ValueError("session_id cannot be blank")
+    try:
+        return str(UUID(candidate))
+    except ValueError as exc:
+        raise ValueError("session_id must be a valid UUID") from exc
+
+
+def _require_user_id(user_id: Optional[str]) -> str:
+    if not user_id:
+        raise ValueError("user_id is required")
+    candidate = user_id.strip()
+    if not candidate:
+        raise ValueError("user_id cannot be blank")
+    return candidate
+
+
+def _safe_history(session_id: str) -> List[Dict[str, str]]:
+    try:
+        history = get_session_history(session_id)
+        return history if isinstance(history, list) else []
+    except Exception as exc:
+        logger.error(f"Failed to fetch history for {session_id}: {exc}")
+        return []
+
+
+def _record_message_safe(
+    session_id: str,
+    *,
+    role: str,
+    message_type: str,
+    content: Optional[str],
+    payload: Optional[Any],
+    user_id: Optional[str],
+) -> None:
+    try:
+        record_message(
+            session_id=session_id,
+            role=role,
+            message_type=message_type,
+            content=content,
+            payload=payload,
+            user_id=user_id,
+        )
+    except Exception as exc:
+        logger.warning(f"Failed to record message for {session_id}: {exc}")
+
+
+def _ensure_session_safe(session_id: str, user_id: str) -> None:
+    try:
+        ensure_session(session_id, user_id)
+    except Exception as exc:
+        logger.warning(f"Failed to ensure session {session_id}: {exc}")
+
+
+def _normalize_agent_response(result: Any) -> Dict[str, Any]:
+    if isinstance(result, BaseModel):
+        return result.model_dump()
+    if isinstance(result, dict):
+        return result
+    if isinstance(result, str):
+        text_result = result.strip()
+        if not text_result:
+            return {"type": "text", "message": ""}
+        try:
+            parsed = json.loads(text_result)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            return {"type": "text", "message": text_result}
+    try:
+        serialized = json.loads(json.dumps(result, default=str))
+        if isinstance(serialized, dict):
+            return serialized
+    except Exception:
+        pass
+    return {"type": "text", "message": str(result)}
 
 
 @app.get("/health")
-def health() -> Dict[str, str]:
+def health_check():
     return {"status": "ok"}
 
 
 @app.post("/agent/respond")
-def agent_respond(req: ChatRequest, authorization: Optional[str] = Header(default=None)):
+def agent_respond(req: AgentRequest, authorization: Optional[str] = Header(default=None)):
     try:
-        # Capture Bearer token from incoming request headers and set runtime override
-        token = None
-        if authorization and authorization.lower().startswith("bearer "):
-            token = authorization.split(" ", 1)[1].strip()
-        set_journeymate_bearer(token)
+        session_id = _resolve_session_id(req.session_id)
+        user_id = _require_user_id(req.user_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
-        # Log session context; downstream components can be extended to use it
-        logger.info(f"Session: {req.session_id} - Processing message")
+    token = None
+    if authorization and authorization.lower().startswith("bearer "):
+        token = authorization.split(" ", 1)[1].strip()
+    set_journeymate_bearer(token)
 
-        result = respond_to_text(req.message, session_id=req.session_id, metadata=req.metadata)
-        # Ensure it's JSON-serializable
-        return JSONResponse(content=result)
+    _ensure_session_safe(session_id, user_id)
+    history_snapshot = _safe_history(session_id)
+    _record_message_safe(
+        session_id,
+        role="user",
+        message_type="text",
+        content=req.message,
+        payload=None,
+        user_id=user_id,
+    )
+
+    try:
+        result = respond_to_text(
+            req.message,
+            session_id=session_id,
+            metadata=req.metadata,
+            history=history_snapshot,
+        )
     except ValueError as ve:
+        logger.warning(f"Bad request for session {session_id}: {ve}")
         raise HTTPException(status_code=400, detail=str(ve))
-    except Exception as e:
+    except Exception:
         logger.exception("Agent invocation failed")
         raise HTTPException(status_code=500, detail="Agent invocation failed")
+
+    response_body = _normalize_agent_response(result)
+    assistant_message = response_body.get("message") or json.dumps(response_body)
+    assistant_payload = response_body.get("payload")
+    assistant_type = response_body.get("type") or "text"
+
+    _record_message_safe(
+        session_id,
+        role="agent",
+        message_type=assistant_type,
+        content=assistant_message,
+        payload=assistant_payload,
+        user_id=user_id,
+    )
+
+    return JSONResponse(content=response_body)
 
 
 @app.put("/admin/prompt")

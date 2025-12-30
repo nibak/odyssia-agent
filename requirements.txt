@@ -6,3 +6,5 @@ requests
 pinecone
 fastapi
 uvicorn
+SQLAlchemy
+psycopg[binary]

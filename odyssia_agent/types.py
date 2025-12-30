@@ -31,20 +31,36 @@ class SpecialRequest(BaseModel):
     description: str
     status: Literal['pending', 'acknowledged', 'unavailable']
 
+class EnquiryOperator(BaseModel):
+    name: str
+    reason: Optional[str] = None
+    hasBespoke: Optional[bool] = None
+
+class EnquirySummary(BaseModel):
+    title: str
+    summary: str
+    operator: EnquiryOperator
+    businessCapabilities: List[str]
+    matchedRequests: Optional[List[str]] = None
+    specialRequests: List[SpecialRequest] = Field(default_factory=list)
+
 class BespokePackage(BaseModel):
     id: str
     name: str
     location: Dict[str, Any] # nested dict for location details
     totalPriceEstimate: Dict[str, Any]
+    summary: Optional[str] = None
+    businessCapabilities: Optional[List[str]] = None
     selectedOfferings: List[Offering]
     specialRequests: List[SpecialRequest]
     preferences: Dict[str, Any]
 
 class BespokeBuilderPayload(BaseModel):
-    status: Literal['draft', 'review', 'finalized']
+    status: Literal['draft', 'review', 'finalized', 'enquiry']
     currentDraft: BespokePackage
     modifications: Optional[Dict[str, List[str]]] = None
     availableCategories: Optional[List[Dict[str, Any]]] = None
+    enquiry: Optional[EnquirySummary] = None
 
 class Action(BaseModel):
     label: str

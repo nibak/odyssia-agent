@@ -25,16 +25,24 @@
         },
         {
             "name": "get_bespoke_variables",
-            "description": "Fetch bespoke add-on/service variables from JourneyMate API.",
+            "description": "Fetch bespoke add-on/service variables from JourneyMate API (optionally scoped to a location).",
             "parameters": {
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "location_id": {
+                        "type": [
+                            "string",
+                            "null"
+                        ],
+                        "description": "Optional JourneyMate location identifier. When provided, the request hits /bespoke-variables?locationId=... to fetch capabilities for that business."
+                    }
+                },
                 "required": []
             }
         },
         {
             "name": "build_bespoke_builder",
-            "description": "Compose a BespokeBuilderPayload using JourneyMate bespoke variables as a 'Services' category.",
+            "description": "Compose an enquiry-style BespokeBuilderPayload with title, summary, business capabilities, and unresolved special requests based on JourneyMate bespoke variables.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -86,7 +94,7 @@
         },
         {
             "name": "start_bespoke_builder",
-            "description": "Convenience tool to start a Bespoke Builder without requiring known location details.",
+            "description": "Convenience tool to start a Bespoke enquiry payload without requiring known location details.",
             "parameters": {
                 "type": "object",
                 "properties": {
