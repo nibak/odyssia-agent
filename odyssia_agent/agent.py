@@ -3,7 +3,7 @@ import os
 import re
 import logging
 import json
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, List
 from dotenv import load_dotenv
 
 from google.adk.agents.llm_agent import LlmAgent
@@ -87,6 +87,23 @@ _SEARCH_KEYWORDS = (
   "itinerary",
   "plan",
 )
+
+_HISTORY_WINDOW = int(os.getenv("AGENT_HISTORY_WINDOW", "12"))
+
+
+def _format_history(history: Optional[List[Dict[str, str]]]) -> str:
+  if not history:
+    return ""
+  relevant = history[-_HISTORY_WINDOW:]
+  lines = []
+  for turn in relevant:
+    role = (turn.get("role") or "user").lower()
+    label = "Assistant" if role.startswith("assist") else "User"
+    content = str(turn.get("content") or "").strip()
+    if not content:
+      continue
+    lines.append(f"{label}: {content}")
+  return "\n".join(lines)
 
 
 def _slugify(value: str) -> str:
@@ -264,7 +281,12 @@ def _enforce_response_contract(
   return finalized
 
 
-def respond_to_text(message: str, session_id: str, metadata: dict | None = None):
+def respond_to_text(
+  message: str,
+  session_id: str,
+  metadata: dict | None = None,
+  history: Optional[List[Dict[str, str]]] = None,
+):
   """Invoke the root agent with a user message and return parsed JSON.
 
   Includes `session_id` and optional `metadata` when invoking the agent to
@@ -281,6 +303,10 @@ def respond_to_text(message: str, session_id: str, metadata: dict | None = None)
   logger.info(f"respond_to_text invoked for session_id={session_id}")
 
   original_message = message
+  history_text = _format_history(history)
+  agent_message = original_message
+  if history_text:
+    agent_message = f"{history_text}\n\nUser: {original_message.strip()}"
   normalized_metadata: Optional[Dict[str, Any]] = None
   if metadata:
     if isinstance(metadata, dict):
@@ -288,12 +314,11 @@ def respond_to_text(message: str, session_id: str, metadata: dict | None = None)
     else:
       logger.warning(f"metadata must be a dict; received {type(metadata)}. Ignoring provided metadata.")
 
-  auto_search = _should_run_auto_search(message, normalized_metadata)
+  auto_search = _should_run_auto_search(original_message, normalized_metadata)
   search_results_raw: str | None = None
   search_results_payload: Any | None = None
-  agent_message = message
   if auto_search:
-    search_results_raw, search_results_payload = _execute_search(message, normalized_metadata)
+    search_results_raw, search_results_payload = _execute_search(original_message, normalized_metadata)
 
     if search_results_payload is not None:
       if normalized_metadata is None:
