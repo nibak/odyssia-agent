@@ -3,6 +3,8 @@ import os
 import re
 import logging
 import json
+import uuid
+from datetime import datetime, timezone
 from typing import Any, Dict, Optional, List
 from dotenv import load_dotenv
 
@@ -88,6 +90,29 @@ _SEARCH_KEYWORDS = (
   "plan",
 )
 
+_IDENTITY_PHRASES = (
+  "what can you do",
+  "what do you do",
+  "who are you",
+  "who am i talking to",
+  "who am i speaking with",
+  "what are you",
+  "what is this",
+  "tell me about yourself",
+  "tell me about you",
+  "what kinds of things",
+  "what services do you offer",
+  "how can you help",
+)
+
+_IDENTITY_INTENTS = {
+  "identity",
+  "introduction",
+  "capabilities",
+  "capability",
+  "intro",
+}
+
 _HISTORY_WINDOW = int(os.getenv("AGENT_HISTORY_WINDOW", "12"))
 
 
@@ -112,8 +137,52 @@ def _slugify(value: str) -> str:
   return cleaned
 
 
+def _iso_timestamp() -> str:
+  return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _generate_response_id(prefix: str = "resp") -> str:
+  return f"{prefix}_{uuid.uuid4().hex[:8]}"
+
+
+def _is_identity_query(message: str, metadata: Optional[Dict[str, Any]]) -> bool:
+  text = (message or "").strip().lower()
+  if not text:
+    return False
+  if any(phrase in text for phrase in _IDENTITY_PHRASES):
+    return True
+  if metadata:
+    intent = str(metadata.get("intent") or "").lower()
+    if intent in _IDENTITY_INTENTS:
+      return True
+    follow_up = str(metadata.get("followup_intent") or "").lower()
+    if follow_up in _IDENTITY_INTENTS:
+      return True
+  # Guard simple "who/what" questions shorter than 8 tokens
+  tokens = text.replace("?", "").split()
+  if 0 < len(tokens) <= 8 and tokens[0] in {"who", "what"} and "you" in tokens:
+    return True
+  return False
+
+
+def _build_identity_response(session_id: str, metadata: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+  return {
+    "id": _generate_response_id("resp_intro"),
+    "timestamp": _iso_timestamp(),
+    "type": "text",
+    "message": "I'm Odyssia, your winery experience concierge. I can surface curated packages, help you craft bespoke itineraries, or answer questions about specific locations. What would you like to explore?",
+    "payload": None,
+    "suggestedActions": [
+      {"label": "Show popular experiences", "value": "show_packages", "type": "button"},
+      {"label": "Start something custom", "value": "start_bespoke", "type": "button"},
+    ],
+  }
+
+
 def _should_run_auto_search(message: str, metadata: Optional[Dict[str, Any]]) -> bool:
   """Determine whether to pre-run search_offerings for the user message."""
+  if _is_identity_query(message, metadata):
+    return False
   if metadata:
     if metadata.get("skip_auto_search"):
       return False
@@ -131,6 +200,8 @@ def _should_run_auto_search(message: str, metadata: Optional[Dict[str, Any]]) ->
 
 
 def _should_run_auto_builder(message: str, metadata: Optional[Dict[str, Any]]) -> bool:
+  if _is_identity_query(message, metadata):
+    return False
   location_hint = None
   if metadata:
     if metadata.get("skip_auto_builder"):
@@ -219,10 +290,14 @@ def _execute_search(query: str, metadata: Optional[Dict[str, Any]]):
   if metadata:
     region_hint = metadata.get("region") or metadata.get("location_region")
   try:
+    logger.info(f"Executing search_offerings with query: '{query}', region: {region_hint}")
     raw = search_offerings(query, region=region_hint)
     try:
       payload = json.loads(raw)
+      result_count = len(payload) if isinstance(payload, list) else 0
+      logger.info(f"search_offerings returned {result_count} results")
     except json.JSONDecodeError:
+      logger.warning("search_offerings returned non-JSON response")
       payload = None
     return raw, payload
   except Exception as e:
@@ -284,13 +359,107 @@ def _enforce_response_contract(
 
   if finalized.get("type") == "package_recommendation":
     payload = finalized.get("payload")
+    
+    # Special check: If search_payload was empty but LLM returned offerings, it's fabricating
+    if isinstance(payload, list) and payload and (search_payload is None or (isinstance(search_payload, list) and len(search_payload) == 0)):
+      logger.error(f"FABRICATION DETECTED: LLM returned {len(payload)} offerings when search returned 0 results")
+      # Force empty and change to text response
+      finalized["type"] = "text"
+      finalized["payload"] = None
+      if not finalized.get("message"):
+        finalized["message"] = "Sorry, there aren't any more at the moment! Would you like to explore a different category or try customizing your experience?"
+    
+    # Strict validation: Detect hallucinated OR modified offerings
+    elif isinstance(payload, list) and payload:
+      is_invalid = False
+      first_item = payload[0]
+      
+      # Check 1: Required fields exist
+      required_fields = ["id", "title", "description", "locationId", "locationName", "category"]
+      if not all(field in first_item for field in required_fields):
+        logger.warning(f"Missing required fields. Expected: {required_fields}, got: {list(first_item.keys())}")
+        is_invalid = True
+      
+      # Check 2: ID must be numeric (database IDs are integers)
+      if not is_invalid:
+        offering_id = first_item.get("id")
+        if isinstance(offering_id, str) and not offering_id.isdigit():
+          logger.warning(f"Invalid offering ID format: {offering_id}. Expected numeric ID from database.")
+          is_invalid = True
+        elif not isinstance(offering_id, (int, str)):
+          is_invalid = True
+      
+      # Check 3: locationId must be numeric
+      if not is_invalid:
+        location_id = first_item.get("locationId")
+        if isinstance(location_id, str) and not location_id.isdigit():
+          logger.warning(f"Invalid locationId format: {location_id}. Expected numeric ID from database.")
+          is_invalid = True
+        elif not isinstance(location_id, (int, str)):
+          is_invalid = True
+      
+      # Check 4: imageUrl must be from S3 bucket (if present)
+      if not is_invalid and first_item.get("imageUrl"):
+        image_url = first_item.get("imageUrl")
+        if isinstance(image_url, str) and "s3.ap-southeast-2.amazonaws.com/locations.photos" not in image_url:
+          logger.warning(f"Invalid imageUrl: {image_url}. Expected S3 bucket URL from database.")
+          is_invalid = True
+      
+      # Check 5: If we have search_payload, compare key fields to detect modifications
+      if not is_invalid and search_payload and isinstance(search_payload, list) and search_payload:
+        # Try to find matching offering by ID to verify data wasn't modified
+        offering_id = first_item.get("id")
+        matching_original = None
+        for orig in search_payload:
+          if orig.get("id") == offering_id:
+            matching_original = orig
+            break
+        
+        if matching_original:
+          # Compare critical fields that should NEVER be modified
+          fields_to_check = ["price", "duration", "locationName", "category"]
+          for field in fields_to_check:
+            if field in first_item and field in matching_original:
+              if first_item[field] != matching_original[field]:
+                logger.error(f"DATA MODIFICATION DETECTED: {field} changed from {matching_original[field]} to {first_item[field]}")
+                is_invalid = True
+                break
+          
+          # Check if description was shortened (sign of summarization)
+          if not is_invalid and "description" in first_item and "description" in matching_original:
+            orig_desc = str(matching_original["description"])
+            new_desc = str(first_item["description"])
+            if len(new_desc) < len(orig_desc) * 0.7:  # More than 30% shorter
+              logger.error(f"DESCRIPTION SUMMARIZATION DETECTED: Original {len(orig_desc)} chars, modified {len(new_desc)} chars")
+              is_invalid = True
+      
+      if is_invalid:
+        logger.error("INVALID OFFERINGS DETECTED (hallucinated or modified) - Forcing re-search with actual database data")
+        payload = None  # Force re-search
+    
     if not isinstance(payload, list):
       payload = None
+    
+    # If we have search_payload from auto-search, use it
     final_payload = payload or search_payload
+    
+    # If still no payload, force a search now
     if final_payload is None:
+      logger.info("No valid payload and no search_payload - executing search_offerings tool")
       _, final_payload = _execute_search(user_query, metadata)
-    if final_payload is None:
+    
+    # If search returns empty/none, ensure we use empty array and inform user
+    if final_payload is None or (isinstance(final_payload, list) and len(final_payload) == 0):
+      logger.info("Search returned no results - setting empty payload")
       final_payload = []
+      # If LLM tried to return package_recommendation type with no results, change to text
+      if finalized.get("type") == "package_recommendation":
+        logger.info("Converting package_recommendation to text response for no results")
+        finalized["type"] = "text"
+        if not finalized.get("message") or "Here are" in finalized.get("message", ""):
+          finalized["message"] = "Sorry, there aren't any more at the moment! Would you like to explore a different category or try customizing your experience?"
+        final_payload = None  # text type should have null payload
+    
     finalized["payload"] = final_payload
 
   if builder_required:
@@ -526,6 +695,9 @@ def respond_to_text(
       normalized_metadata = dict(metadata)
     else:
       logger.warning(f"metadata must be a dict; received {type(metadata)}. Ignoring provided metadata.")
+
+  if _is_identity_query(original_message, normalized_metadata):
+    return _build_identity_response(session_id, normalized_metadata)
 
   auto_search = _should_run_auto_search(original_message, normalized_metadata)
   search_results_raw: str | None = None

@@ -57,6 +57,46 @@ def _require_user_id(user_id: Optional[str]) -> str:
     return candidate
 
 
+def _strip_bearer_token(raw_value: Optional[str]) -> Optional[str]:
+    if not raw_value:
+        return None
+    value = raw_value.strip()
+    if not value:
+        return None
+    if value.lower().startswith("bearer "):
+        return value.split(" ", 1)[1].strip()
+    return None
+
+
+def _extract_journeymate_token(
+    authorization: Optional[str], metadata: Optional[Dict[str, Any]]
+) -> Optional[str]:
+    header_token = _strip_bearer_token(authorization)
+    if header_token:
+        return header_token
+
+    if isinstance(metadata, dict):
+        for key in (
+            "journeymateBearer",
+            "journeymate_bearer",
+            "journeymateToken",
+            "journeymate_token",
+            "bearerToken",
+            "bearer_token",
+        ):
+            candidate = metadata.get(key)
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip()
+
+        nested_auth = metadata.get("auth") if isinstance(metadata.get("auth"), dict) else None
+        if nested_auth:
+            nested_token = nested_auth.get("journeymate")
+            if isinstance(nested_token, str) and nested_token.strip():
+                return nested_token.strip()
+
+    return None
+
+
 def _safe_history(session_id: str) -> List[Dict[str, str]]:
     try:
         history = get_session_history(session_id)
@@ -132,9 +172,7 @@ def agent_respond(req: AgentRequest, authorization: Optional[str] = Header(defau
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
-    token = None
-    if authorization and authorization.lower().startswith("bearer "):
-        token = authorization.split(" ", 1)[1].strip()
+    token = _extract_journeymate_token(authorization, req.metadata)
     set_journeymate_bearer(token)
 
     _ensure_session_safe(session_id, user_id)

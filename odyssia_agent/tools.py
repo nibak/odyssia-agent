@@ -157,7 +157,7 @@ def get_bespoke_variables(location_id: Optional[str] = None) -> str:
     """
     Fetch bespoke variables from JourneyMate API.
 
-    Makes a GET request to `{JOURNEYMATE_API_URL}/bespoke-variables` and returns
+    Makes a GET request to `{JOURNEYMATE_API_URL}/api/bespokeVariablesByLocation` and returns
     the JSON response as a pretty-formatted string. When `location_id` is provided,
     the request is scoped to that business via `?locationId={location_id}` to
     surface location-specific capabilities. If a Bearer token is provided at
@@ -168,9 +168,10 @@ def get_bespoke_variables(location_id: Optional[str] = None) -> str:
     Returns:
         A JSON string representing the bespoke variables (or error message).
     """
-    endpoint = f"{JOURNEYMATE_API_URL.rstrip('/')}/bespoke-variables"
+    endpoint = f"{JOURNEYMATE_API_URL.rstrip('/')}/api/bespokeVariablesByLocation"
     headers = {
         "Accept": "application/json",
+        "Authorization": "Bearer ",
     }
     params: Dict[str, Any] = {}
     if location_id:
