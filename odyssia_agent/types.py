@@ -57,7 +57,6 @@ class BespokePackage(BaseModel):
 
 class BespokeBuilderPayload(BaseModel):
     status: Literal['draft', 'review', 'finalized', 'enquiry']
-    currentDraft: BespokePackage
     modifications: Optional[Dict[str, List[str]]] = None
     availableCategories: Optional[List[Dict[str, Any]]] = None
     enquiry: Optional[EnquirySummary] = None
@@ -70,7 +69,7 @@ class Action(BaseModel):
 class AgentResponse(BaseModel):
     id: str
     timestamp: str
-    type: Literal['text', 'package_recommendation', 'bespoke_builder', 'bespoke_iteration']
+    type: Literal['text', 'package_recommendation', 'bespoke_builder', 'bespoke_iteration', 'location_selection']
     message: str
-    payload: Optional[Union[PackageRecommendationPayload, BespokeBuilderPayload]] = None
+    payload: Optional[Union[PackageRecommendationPayload, BespokeBuilderPayload, List[Dict[str, Any]]]] = None
     suggestedActions: List[Action]

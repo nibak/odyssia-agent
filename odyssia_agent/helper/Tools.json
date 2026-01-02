@@ -25,19 +25,18 @@
         },
         {
             "name": "get_bespoke_variables",
-            "description": "Fetch bespoke add-on/service variables from JourneyMate API (optionally scoped to a location).",
+            "description": "Fetch bespoke add-on/service variables for a specific location. Requires a location_id.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "location_id": {
-                        "type": [
-                            "string",
-                            "null"
-                        ],
-                        "description": "Optional JourneyMate location identifier. When provided, the request hits /bespoke-variables?locationId=... to fetch capabilities for that business."
+                        "type": "string",
+                        "description": "The JourneyMate location identifier. Required to fetch capabilities for that business."
                     }
                 },
-                "required": []
+                "required": [
+                    "location_id"
+                ]
             }
         },
         {

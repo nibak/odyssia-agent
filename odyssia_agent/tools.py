@@ -26,6 +26,54 @@ JOURNEYMATE_API_KEY = os.getenv("JOURNEYMATE_API_KEY")
 # Runtime override from incoming API requests; prefer this over env
 JOURNEYMATE_BEARER: Optional[str] = None
 
+
+def _coerce_numeric_id(value: Any) -> Optional[str]:
+    """Return a numeric id string if `value` looks like an integer id."""
+    if value is None:
+        return None
+    if isinstance(value, int):
+        return str(value) if value >= 0 else None
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isdigit():
+            return text
+    return None
+
+
+def _select_location_id(metadata: Dict[str, Any]) -> Optional[str]:
+    """Select the best location id from inconsistent metadata.
+
+    JourneyMate expects a numeric `locationId`. Prefer numeric candidates when
+    multiple identifiers exist (some indexes store a slug like `loc_*`).
+    """
+    if not isinstance(metadata, dict):
+        return None
+
+    candidate_keys = (
+        "locationId",
+        "location_id",
+        "locationid",
+        "location_location_id",
+        "location_locationId",
+    )
+
+    # 1) Prefer a numeric id from any key.
+    for key in candidate_keys:
+        numeric = _coerce_numeric_id(metadata.get(key))
+        if numeric:
+            return numeric
+
+    # 2) Otherwise, fall back to the first non-empty identifier.
+    for key in candidate_keys:
+        value = metadata.get(key)
+        if value is None:
+            continue
+        if isinstance(value, (int, str)):
+            text = str(value).strip()
+            if text:
+                return text
+    return None
+
 def set_journeymate_bearer(token: Optional[str]) -> None:
     """Set a runtime Bearer token for JourneyMate API calls.
 
@@ -94,19 +142,27 @@ class OfferingSearcher:
                 if not metadata:
                     continue
 
+                # Location identifiers are inconsistently named in Pinecone metadata.
+                # JourneyMate bespoke endpoints require numeric IDs; prefer numeric.
+                location_id = _select_location_id(metadata)
+
                 offerings.append({
                     'score': match.get('score'),
                     'id': metadata.get('id') or metadata.get('offering_id'),
                     'title': metadata.get('name') or metadata.get('offeringName'),
                     'description': metadata.get('description') or metadata.get('offering_description'),
-                    'locationId': metadata.get('locationId') or metadata.get('location_id'),
+                    'locationId': location_id,
                     'locationName': metadata.get('location_name'),
+                    'locationDescription': metadata.get('location_description'),
+                    'locationShortDescription': metadata.get('location_short_description'),
                     'category': metadata.get('location_attraction_name'),
                     'duration': metadata.get('duration'),
                     'price': metadata.get('price'),
                     'currency': metadata.get('currency'),
                     'provider': metadata.get('provider'),
-                    'imageUrl': metadata.get('location_photo')
+                    'imageUrl': metadata.get('location_photo'),
+                    # Optional metadata used for bespoke discovery filtering.
+                    'locationHasBespoke': metadata.get('location_has_bespoke') if metadata.get('location_has_bespoke') is not None else metadata.get('locationHasBespoke'),
                 })
                 
             return offerings
@@ -148,7 +204,16 @@ def search_offerings(query: str, region: str = None) -> str:
     if region:
         filters['location_region'] = region
         
-    results = searcher.search(query, limit=5, filters=filters)
+    # Heuristic: bespoke discovery queries typically need many locations, not just top-5 offerings.
+    query_text = (query or "").lower()
+    is_bespoke_discovery = (
+        ("bespoke" in query_text or "custom" in query_text or "customize" in query_text or "customise" in query_text)
+        and ("location" in query_text or "locations" in query_text or "operator" in query_text or "operators" in query_text)
+        and ("offer" in query_text or "offers" in query_text or "have" in query_text or "has" in query_text or "support" in query_text)
+    )
+    limit = 30 if is_bespoke_discovery else 5
+
+    results = searcher.search(query, limit=limit, filters=filters)
     
     return json.dumps(results, indent=2)
 
@@ -168,35 +233,75 @@ def get_bespoke_variables(location_id: Optional[str] = None) -> str:
     Returns:
         A JSON string representing the bespoke variables (or error message).
     """
+    logger.info(f"=== get_bespoke_variables called with location_id={location_id} ===")
+    
     endpoint = f"{JOURNEYMATE_API_URL.rstrip('/')}/api/bespokeVariablesByLocation"
+    logger.info(f"API URL: {JOURNEYMATE_API_URL}")
+    logger.info(f"Full endpoint: {endpoint}")
+    
     headers = {
         "Accept": "application/json",
-        "Authorization": "Bearer ",
+        "Authorization": "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJhdXRoU291cmNlIjoiZW1haWwiLCJlbWFpbCI6ImRldkBqb3VybmV5bWF0ZS5jby5ueiIsImV4cCI6MTc2OTkxMzU1OSwiaWF0IjoxNzY3MzIxNTU5LCJpc3MiOiJqb3VybmV5bWF0ZSIsInJvbGUiOiJhdXRoZW50aWNhdGVkIiwic3ViIjoiNThiMDE2OTMtYzcwOC00YTM0LWFjODQtNjg3OTVjN2Y0YzZhIiwidG9rZW5UeXBlIjoiY3VzdG9tZXIiLCJ1c2VySWQiOjV9.S9PfeiBiH9bUksKVJJXMC9yKIWyHiZNQAm4-2Z7S0HU",
     }
     params: Dict[str, Any] = {}
     if location_id:
-        params["locationId"] = location_id
+        numeric_id = _coerce_numeric_id(location_id)
+        if not numeric_id:
+            logger.warning(f"Invalid locationId provided to get_bespoke_variables: {location_id}")
+            return json.dumps({"error": "Invalid locationId", "locationId": str(location_id)}, indent=2)
+        params["locationId"] = numeric_id
+        logger.info(f"Added locationId parameter: {numeric_id}")
+    else:
+        logger.info("No location_id provided, fetching all variables")
+    
     # Prefer runtime bearer token from API request
+    token_source = "hardcoded"
     if JOURNEYMATE_BEARER:
         headers["Authorization"] = f"Bearer {JOURNEYMATE_BEARER}"
+        token_source = "JOURNEYMATE_BEARER (runtime)"
+        logger.info(f"Using runtime bearer token (first 20 chars): {JOURNEYMATE_BEARER[:20]}...")
     elif JOURNEYMATE_API_KEY:
         # Fallback to env only if no runtime token provided
         headers["Authorization"] = f"Bearer {JOURNEYMATE_API_KEY}"
+        token_source = "JOURNEYMATE_API_KEY (env)"
+        logger.info(f"Using env API key (first 20 chars): {JOURNEYMATE_API_KEY[:20]}...")
+    else:
+        logger.info("Using hardcoded bearer token")
+    
+    logger.info(f"Token source: {token_source}")
+    logger.info(f"Request params: {params}")
 
     try:
         log_target = endpoint if not params else f"{endpoint}?locationId={params['locationId']}"
-        logger.info(f"Fetching bespoke variables from: {log_target}")
+        logger.info(f"Making GET request to: {log_target}")
+        
         resp = requests.get(endpoint, headers=headers, params=params or None, timeout=15)
+        logger.info(f"Response status code: {resp.status_code}")
+        logger.info(f"Response headers: {dict(resp.headers)}")
+        
         resp.raise_for_status()
+        
         data = resp.json()
-        return json.dumps(data, indent=2)
+        logger.info(f"Successfully fetched bespoke variables. Response keys: {list(data.keys()) if isinstance(data, dict) else 'not a dict'}")
+        logger.info(f"Response data length: {len(str(data))} characters")
+        
+        result = json.dumps(data, indent=2)
+        logger.info(f"Returning JSON string of length: {len(result)}")
+        return result
     except requests.HTTPError as e:
         status = getattr(e.response, 'status_code', 'unknown')
         text = getattr(e.response, 'text', '')
-        logger.error(f"HTTP error fetching bespoke variables: {status} {text}")
+        logger.error(f"HTTP error fetching bespoke variables: {status}")
+        logger.error(f"Response body: {text}")
+        logger.error(f"Request URL was: {log_target}")
+        logger.error(f"Token source was: {token_source}")
         return f"Error fetching bespoke variables: HTTP {status}"
     except Exception as e:
         logger.error(f"Unexpected error fetching bespoke variables: {e}")
+        logger.error(f"Exception type: {type(e).__name__}")
+        logger.error(f"Request was to: {endpoint}")
+        import traceback
+        logger.error(f"Traceback: {traceback.format_exc()}")
         return "Error fetching bespoke variables."
 
 
@@ -349,7 +454,7 @@ def build_bespoke_builder(
     follow-up.
 
     Args:
-        location_id: Identifier of the location (e.g., "loc_domaine_odyssia").
+        location_id: Numeric identifier of the location (e.g., "38").
         location_name: Human-readable name of the location.
         description: Optional enquiry summary supplied by the agent.
         image_url: Optional hero image for the card.
@@ -365,9 +470,12 @@ def build_bespoke_builder(
     image_url = image_url or ""
     interests = interests or []
 
+    dataset: Any = []
     try:
-        raw = get_bespoke_variables(location_id=location_id)
-        dataset = json.loads(raw)
+        # Only call the API when we have a valid numeric ID.
+        if _coerce_numeric_id(location_id):
+            raw = get_bespoke_variables(location_id=location_id)
+            dataset = json.loads(raw)
     except Exception as e:
         logger.error(f"Failed to load bespoke variables: {e}")
         dataset = []
@@ -388,78 +496,40 @@ def build_bespoke_builder(
         for idx, request in enumerate(missing_requests, start=1)
     ]
 
-    guest_label = "guest" if participants == 1 else "guests"
-    summary_parts = []
-    if description.strip():
-        summary_parts.append(description.strip())
-    else:
-        summary_parts.append(
-            f"Your request will be sent to {location_name} as a bespoke enquiry for {participants} {guest_label}."
-        )
-    if budget:
-        summary_parts.append(f"Budget preference: {budget}.")
-    if interests:
-        summary_parts.append(f"Key priorities: {_list_to_sentence(interests[:4])}.")
-    summary_text = " ".join(summary_parts).strip()
-
-    if matched_capabilities:
-        reason_text = f"They already support {_list_to_sentence(matched_capabilities[:3])}, which aligns with your brief."
-    elif capabilities:
-        reason_text = f"They can accommodate bespoke services such as {_list_to_sentence(capabilities[:3])}."
-    else:
-        reason_text = f"{location_name} accepts bespoke enquiries and can tailor the experience to your preferences."
-
     enquiry_title = f"Bespoke enquiry with {location_name}"
-    location_description = location_meta.get("description") or description
-    hero_image = image_url or location_meta.get("imageUrl") or location_meta.get("photoUrl")
-
+    
+    # Convert services to simple offerings format
+    offerings_list = [
+        {
+            "id": service["id"],
+            "name": service["name"],
+            "description": service["description"]
+        }
+        for service in services_offerings
+    ]
+    
+    # Convert special requests to simple string array
+    special_requests_list = [req for req in missing_requests]
+    
     payload = {
-        "status": "enquiry",
-        "currentDraft": {
-            "id": f"enquiry_{location_id}",
-            "name": enquiry_title,
-            "location": {
-                "id": location_id,
-                "name": location_name,
-                "description": location_description,
-                "imageUrl": hero_image,
-            },
-            "summary": summary_text,
-            "businessCapabilities": capabilities,
-            "totalPriceEstimate": {"amount": 0, "currency": currency, "isEstimate": True},
-            "selectedOfferings": [],
-            "specialRequests": special_requests_payload,
-            "preferences": {
-                "budget": budget,
-                "participants": participants,
-                "interests": interests,
-            },
-        },
-        "availableCategories": [
-            {
-                "name": "Services",
-                "offerings": services_offerings,
-            }
-        ] if services_offerings else [],
         "enquiry": {
             "title": enquiry_title,
-            "summary": summary_text,
-            "operator": {
-                "name": location_name,
-                "reason": reason_text,
-                "hasBespoke": True if has_bespoke is None else bool(has_bespoke),
-            },
-            "businessCapabilities": capabilities,
-            "matchedRequests": matched_capabilities,
-            "specialRequests": special_requests_payload,
-        },
+            "date": "",  # To be filled by caller or agent
+            "participants": participants,
+            "offerings": offerings_list,
+            "specialRequests": special_requests_list,
+            "estCost": {
+                "amount": "0",
+                "currency": currency
+            }
+        }
     }
 
     return json.dumps(payload, indent=2)
 
 
 def start_bespoke_builder(
-    location_id: str = "loc_unknown",
+    location_id: str = "",
     location_name: str = "Custom Experience",
     description: str = "",
     image_url: str = "",
