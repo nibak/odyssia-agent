@@ -27,6 +27,36 @@ interface Action {
 }
 ```
 
+## Capability / Identity Responses
+
+When the user asks broad intent questions (e.g., "What can you do?" or "Who am I talking to?"), respond with a lightweight `text` envelope that first explains who the agent is and the types of support it offers. Do **not** jump directly into package recommendations in this state—wait until the user signals an interest category or location. This means no downstream tooling (package search, bespoke builder bootstrap, location lookups, etc.) should be invoked yet; the agent should simply answer from cached identity/competency copy.
+
+### Example Intro Response
+
+```json
+{
+  "id": "resp_intro_001",
+  "timestamp": "2024-06-13T09:55:21Z",
+  "type": "text",
+  "message": "I'm Odyssia, your winery experience concierge. I can suggest curated packages, help you build bespoke itineraries, or answer questions about specific locations. What would you like to explore?",
+  "payload": null,
+  "suggestedActions": [
+    {
+      "label": "Show popular experiences",
+      "value": "show_packages",
+      "type": "button"
+    },
+    {
+      "label": "Build something custom",
+      "value": "start_bespoke",
+      "type": "button"
+    }
+  ]
+}
+```
+
+Only transition into `package_recommendation` or `bespoke_builder` types after the user indicates a concrete preference (interest, destination, group info, etc.). Until then, keep `payload` as `null`, `type` as `text`, and reuse the intro copy (plus suggested actions) so the UI never renders recommendation cards prematurely.
+
 ## 1. Package Recommendation Payload
 
 Used when the agent suggests pre-built wine tour packages.
