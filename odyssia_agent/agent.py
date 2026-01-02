@@ -4,14 +4,15 @@ import re
 import logging
 import json
 import uuid
+import unicodedata
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional, List
+from typing import Any, Dict, Optional, List, Tuple
 from dotenv import load_dotenv
 
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.models.lite_llm import LiteLlm
 
-from .tools import search_offerings, get_bespoke_variables, build_bespoke_builder, start_bespoke_builder
+from .tools import search_offerings, get_bespoke_variables, build_bespoke_builder, start_bespoke_builder, compute_bespoke_est_cost
 import litellm
 
 # Force load env variables from project root
@@ -118,6 +119,99 @@ _IDENTITY_INTENTS = {
 _HISTORY_WINDOW = int(os.getenv("AGENT_HISTORY_WINDOW", "12"))
 
 
+_LOCATION_INDEX_CACHE: Optional[Dict[str, Dict[str, Any]]] = None
+
+
+def _load_location_index() -> Dict[str, Dict[str, Any]]:
+  """Load a local location index (if present) for existence/bespoke validation.
+
+  This repo ships `scratch.json` which acts as a system-of-record snapshot.
+  In production, this file may not exist; callers should treat empty index
+  as "not available" and fall back to API/search-based signals.
+  """
+  global _LOCATION_INDEX_CACHE
+  if _LOCATION_INDEX_CACHE is not None:
+    return _LOCATION_INDEX_CACHE
+
+  index: Dict[str, Dict[str, Any]] = {}
+  # Allow override for deployments.
+  candidate_path = os.getenv("ODYSSIA_LOCATIONS_PATH")
+  if not candidate_path:
+    candidate_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "scratch.json")
+
+  try:
+    if not os.path.exists(candidate_path):
+      _LOCATION_INDEX_CACHE = {}
+      return _LOCATION_INDEX_CACHE
+    with open(candidate_path, "r", encoding="utf-8") as f:
+      raw = json.load(f)
+    if not isinstance(raw, list):
+      _LOCATION_INDEX_CACHE = {}
+      return _LOCATION_INDEX_CACHE
+
+    for item in raw:
+      if not isinstance(item, dict):
+        continue
+      loc_id = item.get("id")
+      if not isinstance(loc_id, int):
+        continue
+      loc_name = item.get("name")
+      has_bespoke = item.get("hasBespoke")
+      loc_desc = item.get("shortDescription")
+      if not isinstance(loc_desc, str) or not loc_desc.strip():
+        loc_desc = item.get("description")
+      loc_desc = loc_desc.strip() if isinstance(loc_desc, str) else ""
+      # Pull a representative image from locationPhoto.
+      image_url = ""
+      photos = item.get("locationPhoto")
+      if isinstance(photos, list) and photos:
+        # Prefer order=0, else first photoUrl.
+        ordered = None
+        for p in photos:
+          if isinstance(p, dict) and p.get("order") == 0 and isinstance(p.get("photoUrl"), str):
+            ordered = p.get("photoUrl")
+            break
+        if ordered:
+          image_url = ordered
+        else:
+          for p in photos:
+            if isinstance(p, dict) and isinstance(p.get("photoUrl"), str):
+              image_url = p.get("photoUrl")
+              break
+
+      index[str(loc_id)] = {
+        "locationId": str(loc_id),
+        "locationName": loc_name if isinstance(loc_name, str) else "",
+        "imageUrl": image_url,
+        "description": loc_desc,
+        "hasBespoke": bool(has_bespoke) if isinstance(has_bespoke, bool) else None,
+      }
+  except Exception as e:
+    logger.info(f"Failed to load location index from {candidate_path}: {e}")
+    index = {}
+
+  _LOCATION_INDEX_CACHE = index
+  return _LOCATION_INDEX_CACHE
+
+
+def _bespoke_locations_from_index(limit: int = 10) -> List[Dict[str, Any]]:
+  index = _load_location_index()
+  if not index:
+    return []
+  bespoke = [
+    {
+      "locationId": v.get("locationId"),
+      "locationName": v.get("locationName") or "",
+      "imageUrl": v.get("imageUrl") or "",
+      "description": v.get("description") or "",
+    }
+    for v in index.values()
+    if isinstance(v, dict) and v.get("hasBespoke") is True
+  ]
+  bespoke.sort(key=lambda x: int(x.get("locationId")) if str(x.get("locationId")).isdigit() else 10**12)
+  return bespoke[: max(0, int(limit))]
+
+
 def _is_bespoke_discovery_query(message: str, metadata: Optional[Dict[str, Any]]) -> bool:
   """True when the user is asking *which locations* support bespoke/custom.
 
@@ -133,6 +227,19 @@ def _is_bespoke_discovery_query(message: str, metadata: Optional[Dict[str, Any]]
   bespoke_markers = ("bespoke", "custom", "customize", "customise")
   if not any(marker in text for marker in bespoke_markers):
     return False
+
+  # If the user wants bespoke but hasn't selected a location yet, treat this as
+  # discovery so we can present valid bespoke-enabled locations.
+  if not _metadata_has_location(metadata):
+    intent_phrases = (
+      "i want",
+      "want",
+      "help me",
+      "can you",
+      "need",
+    )
+    if any(phrase in text for phrase in intent_phrases):
+      return True
 
   # User is explicitly asking about locations/operators that offer bespoke.
   if "location" in text or "locations" in text or "operators" in text or "operator" in text:
@@ -222,9 +329,20 @@ def _offering_has_bespoke_flag(offering: Dict[str, Any]) -> Optional[bool]:
 def _parse_has_bespoke_from_variables(raw: Any) -> Optional[bool]:
   """Parse hasBespoke signal from get_bespoke_variables response."""
   if isinstance(raw, dict):
+    # Common error payloads should fail closed.
+    if raw.get("error"):
+      return False
+
     value = _coerce_bool(raw.get("hasBespoke"))
     if value is not None:
       return value
+
+    # Some implementations wrap variables under a known key.
+    for key in ("variables", "data", "items", "results"):
+      block = raw.get(key)
+      if isinstance(block, list):
+        return True if len(block) > 0 else False
+
     for key in ("location", "meta"):
       block = raw.get(key)
       if isinstance(block, dict):
@@ -233,6 +351,10 @@ def _parse_has_bespoke_from_variables(raw: Any) -> Optional[bool]:
           return value
     return None
   if isinstance(raw, list):
+    # Most commonly the API returns a list of bespoke variables. Treat any
+    # non-empty list as bespoke-capable.
+    if len(raw) == 0:
+      return False
     for entry in raw:
       if not isinstance(entry, dict):
         continue
@@ -242,7 +364,11 @@ def _parse_has_bespoke_from_variables(raw: Any) -> Optional[bool]:
       value = _coerce_bool(entry.get("locationHasBespoke"))
       if value is not None:
         return value
-    return None
+      # If the list contains a structured error, fail closed.
+      if entry.get("error"):
+        return False
+
+    return True
   return None
 
 
@@ -251,9 +377,14 @@ def _filter_bespoke_locations(search_payload: Any, metadata: Optional[Dict[str, 
   if not isinstance(search_payload, list):
     return []
 
+  # If we have a local index, use it as the source of truth for existence and
+  # bespoke capability.
+  local_index = _load_location_index()
+
   # Collect distinct location candidates with best-effort hasBespoke flags.
   candidates_by_id: Dict[str, Dict[str, Any]] = {}
   flags_by_id: Dict[str, Optional[bool]] = {}
+  candidate_order: List[str] = []
 
   for offering in search_payload:
     if not isinstance(offering, dict):
@@ -263,6 +394,12 @@ def _filter_bespoke_locations(search_payload: Any, metadata: Optional[Dict[str, 
     if loc_id is None or not isinstance(loc_name, str) or not loc_name.strip():
       continue
     loc_id_str = str(loc_id)
+    if local_index:
+      indexed = local_index.get(loc_id_str)
+      if not indexed:
+        continue
+      if indexed.get("hasBespoke") is not True:
+        continue
     if loc_id_str not in candidates_by_id:
       image_url = offering.get("imageUrl")
       loc_desc = offering.get("locationDescription") or offering.get("location_description") or offering.get("location_short_description")
@@ -276,6 +413,7 @@ def _filter_bespoke_locations(search_payload: Any, metadata: Optional[Dict[str, 
         "description": loc_desc,
       }
       flags_by_id[loc_id_str] = _offering_has_bespoke_flag(offering)
+      candidate_order.append(loc_id_str)
     else:
       # If we have no image yet, fill it.
       if not candidates_by_id[loc_id_str].get("imageUrl") and isinstance(offering.get("imageUrl"), str):
@@ -295,31 +433,69 @@ def _filter_bespoke_locations(search_payload: Any, metadata: Optional[Dict[str, 
   if not candidates_by_id:
     return []
 
-  # First, keep those explicitly true in search metadata.
-  verified: List[Dict[str, Any]] = []
-  unknown_ids: List[str] = []
-  for loc_id_str, location_obj in candidates_by_id.items():
-    flag = flags_by_id.get(loc_id_str)
-    if flag is True:
-      verified.append(location_obj)
-    elif flag is None:
-      unknown_ids.append(loc_id_str)
-    # flag False => exclude
+  # If we have a local index, candidates are already verified.
+  if local_index:
+    verified: List[Dict[str, Any]] = []
+    for loc_id_str in candidate_order:
+      loc = candidates_by_id.get(loc_id_str)
+      if not isinstance(loc, dict):
+        continue
+      verified.append({
+        "locationId": str(loc.get("locationId") or loc_id_str),
+        "locationName": str(loc.get("locationName") or "").strip(),
+        "imageUrl": str(loc.get("imageUrl") or ""),
+        "description": str(loc.get("description") or ""),
+      })
+    return [
+      loc for loc in verified
+      if isinstance(loc, dict)
+      and isinstance(loc.get("locationId"), str) and loc.get("locationId")
+      and isinstance(loc.get("locationName"), str) and loc.get("locationName")
+      and isinstance(loc.get("imageUrl"), str)
+      and isinstance(loc.get("description"), str)
+    ]
 
-  # If search metadata doesn't include bespoke flags, verify via get_bespoke_variables.
-  # Limit API calls to avoid worst-case fan-out.
+  # Always verify bespoke capability via JourneyMate before returning locations.
+  # This avoids stale/incorrect `locationHasBespoke` metadata (and prevents
+  # showing locations that don't exist in the bespoke system).
   MAX_VERIFY = 25
-  for loc_id_str in unknown_ids[:MAX_VERIFY]:
+  verified: List[Dict[str, Any]] = []
+
+  to_verify: List[str] = []
+  for loc_id_str in candidate_order:
+    flag = flags_by_id.get(loc_id_str)
+    if flag is False:
+      continue
+    # JourneyMate bespoke endpoints require numeric IDs.
+    if not loc_id_str.isdigit():
+      continue
+    to_verify.append(loc_id_str)
+
+  for loc_id_str in to_verify[:MAX_VERIFY]:
     try:
       raw = get_bespoke_variables(location_id=loc_id_str)
       parsed = json.loads(raw) if isinstance(raw, str) else raw
       has_bespoke = _parse_has_bespoke_from_variables(parsed)
       if has_bespoke is True:
-        verified.append(candidates_by_id[loc_id_str])
+        loc = candidates_by_id[loc_id_str]
+        verified.append({
+          "locationId": str(loc.get("locationId") or loc_id_str),
+          "locationName": str(loc.get("locationName") or "").strip(),
+          "imageUrl": str(loc.get("imageUrl") or ""),
+          "description": str(loc.get("description") or ""),
+        })
     except Exception as e:
       logger.info(f"Skipping bespoke verification for location_id={loc_id_str}: {e}")
 
-  return verified
+  # Filter out any incomplete entries (defensive).
+  return [
+    loc for loc in verified
+    if isinstance(loc, dict)
+    and isinstance(loc.get("locationId"), str) and loc.get("locationId")
+    and isinstance(loc.get("locationName"), str) and loc.get("locationName")
+    and isinstance(loc.get("imageUrl"), str)
+    and isinstance(loc.get("description"), str)
+  ]
 
 
 def _format_history(history: Optional[List[Dict[str, str]]]) -> str:
@@ -462,6 +638,8 @@ def _extract_location_hint(message: str, metadata: Optional[Dict[str, Any]]) -> 
   patterns = [
     r"(?:in|at|around)\s+([A-Za-z][A-Za-z\s]+)",
     r"for\s+([A-Za-z][A-Za-z\s]+)",
+    r"with\s+([A-Za-z][A-Za-z\s&'\-]+)",
+    r"(?:operator|company|provider)\s*[:\-]\s*([A-Za-z][A-Za-z\s&'\-]+)",
   ]
   for pattern in patterns:
     match = re.search(pattern, message, re.IGNORECASE)
@@ -471,15 +649,21 @@ def _extract_location_hint(message: str, metadata: Optional[Dict[str, Any]]) -> 
       candidate = candidate.strip()
       if candidate:
         return candidate
+  # Fallback: pick a likely proper-noun phrase from the message.
   stripped = message.strip()
-  cleaned = re.sub(r"\b(bespoke|package|experience|itinerary|tour|trip|draft|builder)\b.*$", "", stripped, flags=re.IGNORECASE).strip()
-  if not cleaned:
+  if not stripped:
     return None
-  tokens = cleaned.split()
-  if 0 < len(tokens) <= 5:
-    capitalized = sum(1 for token in tokens if token[:1].isalpha() and token[:1].isupper())
-    if capitalized >= max(1, len(tokens) - 1):
-      return cleaned
+
+  # Find sequences of capitalized words (e.g., "Appellation Wine Tours").
+  candidates = re.findall(r"\b([A-Z][A-Za-z&'\-]+(?:\s+[A-Z][A-Za-z&'\-]+){1,6})\b", stripped)
+  if candidates:
+    # Prefer phrases that look like operators.
+    preferred = [c for c in candidates if re.search(r"\b(Tours|Wine|Winery|Vineyards|Estate)\b", c)]
+    pick_from = preferred or candidates
+    # Choose the last such phrase (often the most specific at end of sentence).
+    chosen = pick_from[-1].strip()
+    if chosen:
+      return chosen
   return None
 
 
@@ -492,6 +676,133 @@ def _extract_participants_hint(message: str, metadata: Optional[Dict[str, Any]])
   if match:
     return int(match.group(1))
   return None
+
+
+def _extract_offering_removal_hint(message: str) -> Optional[str]:
+  """Extract an offering name the user wants removed/excluded."""
+  if not isinstance(message, str):
+    return None
+  text = message.strip()
+  if not text:
+    return None
+
+  # Some clients append UI metadata like "Filters:" on subsequent lines.
+  # Only parse the user-intent portion to avoid missing matches.
+  head = text.split("\n\nFilters:", 1)[0].strip()
+  if head:
+    text = head
+
+  # Prefer an explicitly quoted name if present (handles straight + curly quotes).
+  quoted = re.findall(r"[\"\u201c\u201d\u2018\u2019']([^\"\u201c\u201d\u2018\u2019']+)[\"\u201c\u201d\u2018\u2019']", text)
+  if quoted:
+    candidate = quoted[-1].strip()
+    if candidate:
+      return candidate
+
+  patterns = [
+    r"\b(?:i\s+)?do\s+not\s+want\s+([^\n\r]+)",
+    r"\b(?:i\s+)?don't\s+want\s+([^\n\r]+)",
+    r"\bremove\s+([^\n\r]+)",
+    r"\bexclude\s+([^\n\r]+)",
+    r"\bomit\s+([^\n\r]+)",
+    r"\bwithout\s+([^\n\r]+)",
+    r"\b(?:do\s+not|don't)\s+include\s+([^\n\r]+)",
+  ]
+  for pat in patterns:
+    match = re.search(pat, text, re.IGNORECASE)
+    if match:
+      candidate = match.group(1).strip().strip("\"'\u201c\u201d\u2018\u2019")
+      # Trim common filler phrasing.
+      candidate = re.sub(r"^(?:to\s+include|include|to\s+have|have|any|the)\s+", "", candidate, flags=re.IGNORECASE).strip()
+      return candidate or None
+  return None
+
+
+def _normalize_text(value: Any) -> str:
+  if not isinstance(value, str):
+    return ""
+  text = unicodedata.normalize("NFKD", value)
+  text = text.lower().strip()
+  # Normalize common curly quotes to reduce mismatch.
+  text = (
+    text.replace("\u2018", "'")
+        .replace("\u2019", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+  )
+  # Keep alphanumerics and whitespace; treat punctuation as separators.
+  text = re.sub(r"[^a-z0-9\s]+", " ", text)
+  return re.sub(r"\s+", " ", text).strip()
+
+
+def _normalize_offering_name(value: str) -> str:
+  norm = _normalize_text(value)
+  # Remove common stopwords that often differ between user phrasing and catalog.
+  norm = re.sub(r"\b(and|the|a|an|at)\b", " ", norm)
+  return re.sub(r"\s+", " ", norm).strip()
+
+
+def _apply_offering_removal_to_payload(prior_payload: Any, offering_name: str) -> Optional[Dict[str, Any]]:
+  """Remove offerings by (case-insensitive) name match from prior builder payload."""
+  if not offering_name or not isinstance(offering_name, str):
+    return None
+  if not isinstance(prior_payload, dict):
+    return None
+  enquiry = prior_payload.get("enquiry")
+  if not isinstance(enquiry, dict):
+    return None
+  offerings = enquiry.get("offerings")
+  if not isinstance(offerings, list):
+    return None
+
+  target_norm = _normalize_offering_name(offering_name)
+  if not target_norm:
+    return None
+
+  kept: List[Dict[str, Any]] = []
+  removed = 0
+  for off in offerings:
+    if not isinstance(off, dict):
+      continue
+    name = off.get("name")
+    name_norm = _normalize_offering_name(name) if isinstance(name, str) else ""
+    # Remove if exact match or strong substring match.
+    if name_norm and (name_norm == target_norm or target_norm in name_norm or name_norm in target_norm):
+      removed += 1
+      continue
+    kept.append(off)
+
+  if removed == 0:
+    return None
+
+  updated = dict(prior_payload)
+  updated_enquiry = dict(enquiry)
+  updated_enquiry["offerings"] = kept
+
+  # Recompute estimated cost based on remaining offerings.
+  try:
+    location_id = str(updated_enquiry.get("locationId") or "").strip()
+    participants = updated_enquiry.get("participants")
+    pax = participants if isinstance(participants, int) and participants > 0 else 1
+    currency = "NZD"
+    est_cost = updated_enquiry.get("estCost")
+    if isinstance(est_cost, dict) and isinstance(est_cost.get("currency"), str) and est_cost.get("currency").strip():
+      currency = est_cost.get("currency").strip()
+    offering_ids = [str(o.get("id")) for o in kept if isinstance(o, dict) and o.get("id")]
+    if location_id and offering_ids:
+      updated_enquiry["estCost"] = compute_bespoke_est_cost(
+        location_id=location_id,
+        offering_ids=offering_ids,
+        participants=pax,
+        currency=currency,
+      )
+    else:
+      updated_enquiry["estCost"] = {"amount": "0", "currency": currency}
+  except Exception:
+    pass
+
+  updated["enquiry"] = updated_enquiry
+  return updated
 
 
 def _execute_search(query: str, metadata: Optional[Dict[str, Any]]):
@@ -527,30 +838,88 @@ def _execute_builder(message: str, metadata: Optional[Dict[str, Any]]):
 
   kwargs: Dict[str, Any] = {}
   builder_fn = start_bespoke_builder
-  if location_hint:
+
+  def _verify_bespoke_location_id(loc_id_str: str) -> bool:
+    """Return True only if JourneyMate indicates bespoke is available."""
+    if not isinstance(loc_id_str, str) or not loc_id_str.strip().isdigit():
+      return False
+    try:
+      raw = get_bespoke_variables(location_id=loc_id_str.strip())
+      parsed = json.loads(raw) if isinstance(raw, str) else raw
+      return _parse_has_bespoke_from_variables(parsed) is True
+    except Exception:
+      return False
+
+  # Prefer explicit numeric location id from metadata (server/UI selection).
+  meta_location_id = None
+  meta_location_name = None
+  if isinstance(metadata, dict):
+    # Strong preference: if we already have a draft, always trust its location.
+    builder_payload = metadata.get("builder_payload")
+    if isinstance(builder_payload, dict):
+      enquiry = builder_payload.get("enquiry")
+      if isinstance(enquiry, dict):
+        draft_loc_id = enquiry.get("locationId") or enquiry.get("location_id")
+        draft_loc_name = enquiry.get("locationName") or enquiry.get("location_name")
+        if isinstance(draft_loc_id, (str, int)) and str(draft_loc_id).strip().isdigit():
+          meta_location_id = str(draft_loc_id).strip()
+        if isinstance(draft_loc_name, str) and draft_loc_name.strip():
+          meta_location_name = draft_loc_name.strip()
+
+    # Fall back to explicit metadata fields.
+    meta_location_id = metadata.get("location_id") or metadata.get("locationId")
+    meta_location_name = metadata.get("location_name") or metadata.get("locationName")
+
+  if isinstance(meta_location_id, (str, int)) and str(meta_location_id).strip().isdigit():
+    candidate_id = str(meta_location_id).strip()
+    # Guardrail: reject numeric ids that don't actually have bespoke variables.
+    if _verify_bespoke_location_id(candidate_id):
+      builder_fn = build_bespoke_builder
+      kwargs["location_id"] = candidate_id
+      if isinstance(meta_location_name, str) and meta_location_name.strip():
+        kwargs["location_name"] = meta_location_name.strip()
+      elif location_hint:
+        kwargs["location_name"] = location_hint
+
+  if location_hint and "location_id" not in kwargs:
     # If we only have a human name, try to resolve a numeric locationId via search.
     resolved_location_id: Optional[str] = None
+    resolved_location_name: Optional[str] = None
     _, payload = _execute_search(location_hint, metadata)
     if isinstance(payload, list):
       hint_norm = (location_hint or "").strip().lower()
+      # Collect candidate ids in priority order, then verify bespoke.
+      candidates: List[Tuple[str, str]] = []
+      seen_ids: set[str] = set()
       for offering in payload:
         if not isinstance(offering, dict):
           continue
         loc_name = offering.get("locationName")
         loc_id = offering.get("locationId")
-        if isinstance(loc_name, str) and isinstance(loc_id, (str, int)):
-          if hint_norm and hint_norm in loc_name.strip().lower():
-            resolved_location_id = str(loc_id).strip()
-            break
-      if not resolved_location_id and payload:
-        first = payload[0]
-        if isinstance(first, dict) and isinstance(first.get("locationId"), (str, int)):
-          resolved_location_id = str(first.get("locationId")).strip()
+        if not (isinstance(loc_name, str) and isinstance(loc_id, (str, int))):
+          continue
+        loc_id_str = str(loc_id).strip()
+        loc_name_str = loc_name.strip()
+        if not loc_id_str or not loc_id_str.isdigit() or loc_id_str in seen_ids:
+          continue
+        # Prefer names that match the hint.
+        priority = 0 if (hint_norm and hint_norm in loc_name_str.lower()) else 1
+        candidates.append((str(priority), loc_id_str + "|" + loc_name_str))
+        seen_ids.add(loc_id_str)
+
+      # Sort by priority while keeping stable order for same priority.
+      candidates_sorted: List[Tuple[str, str]] = sorted(candidates, key=lambda x: x[0])
+      for _prio, packed in candidates_sorted:
+        loc_id_str, loc_name_str = packed.split("|", 1)
+        if _verify_bespoke_location_id(loc_id_str):
+          resolved_location_id = loc_id_str
+          resolved_location_name = loc_name_str
+          break
 
     if resolved_location_id and resolved_location_id.isdigit():
       builder_fn = build_bespoke_builder
       kwargs["location_id"] = resolved_location_id
-    kwargs["location_name"] = location_hint
+    kwargs["location_name"] = resolved_location_name or location_hint
   if participants_hint:
     kwargs["participants"] = participants_hint
   if budget_hint:
@@ -589,19 +958,21 @@ def _enforce_response_contract(
   # If the LLM claims a bespoke_builder, always enforce the canonical
   # tool-generated payload shape to avoid hallucinated IDs and schemas.
   if finalized.get("type") == "bespoke_builder":
-    payload = finalized.get("payload")
-    looks_like_tool_payload = False
-    if isinstance(payload, dict):
-      # Current tool returns {"enquiry": {...}}.
-      if isinstance(payload.get("enquiry"), dict):
-        looks_like_tool_payload = True
-      # Normalized builder blocks may appear as {builder:{currentDraft:...}}.
-      if isinstance(payload.get("currentDraft"), dict):
-        looks_like_tool_payload = True
-      if isinstance(payload.get("builder"), dict) and isinstance(payload.get("builder", {}).get("currentDraft"), dict):
-        looks_like_tool_payload = True
-
-    if not looks_like_tool_payload:
+    # Always prefer the tool-built payload when available (auto_builder)
+    # so the LLM cannot fabricate offering IDs or schemas.
+    if builder_payload is not None:
+      finalized["payload"] = builder_payload
+      if not finalized.get("message"):
+        finalized["message"] = "Here is a bespoke draft based on your request."
+      if not finalized["suggestedActions"]:
+        finalized["suggestedActions"] = [
+          {"label": "Adjust draft", "value": "update draft", "type": "button"},
+          {"label": "Confirm draft", "value": "confirm draft", "type": "button"},
+        ]
+    else:
+      # Rebuild via tools using best-effort hints. Even if the LLM payload
+      # *looks* like a tool payload, we don't trust it.
+      payload = finalized.get("payload")
       hint_meta = dict(metadata or {})
       if isinstance(payload, dict):
         # Accept either camelCase or snake_case.
@@ -636,6 +1007,38 @@ def _enforce_response_contract(
             {"label": "Adjust draft", "value": "update draft", "type": "button"},
             {"label": "Confirm draft", "value": "confirm draft", "type": "button"},
           ]
+
+  # If the LLM returns a location_selection, never trust its payload.
+  # Rebuild it from real data sources to prevent nonexistent/non-bespoke locations.
+  if finalized.get("type") == "location_selection":
+    locations = _bespoke_locations_from_index(limit=10)
+    if not locations:
+      final_search_payload = search_payload
+      if final_search_payload is None:
+        _, final_search_payload = _execute_search(user_query, metadata)
+      locations = _filter_bespoke_locations(final_search_payload, metadata)
+
+    if locations:
+      finalized["type"] = "location_selection"
+      finalized["payload"] = locations
+      if not finalized.get("message"):
+        finalized["message"] = "Here are locations that offer bespoke experiences. Please select one to continue."
+      finalized["suggestedActions"] = [
+        {
+          "label": f"Select {loc.get('locationName')}",
+          "value": str(loc.get("locationId")),
+          "type": "button",
+        }
+        for loc in locations
+        if isinstance(loc, dict) and loc.get("locationId") and loc.get("locationName")
+      ]
+      return _normalize_response_schema(finalized)
+
+    finalized["type"] = "text"
+    finalized["payload"] = None
+    finalized["message"] = "Sorry, I couldn't find any bespoke-enabled locations at the moment. Would you like to explore standard experiences instead?"
+    finalized["suggestedActions"] = finalized.get("suggestedActions") or []
+    return _normalize_response_schema(finalized)
 
   # Bespoke discovery routing: always return location_selection using distinct
   # locations derived from search_offerings results.
@@ -801,7 +1204,40 @@ def _enforce_response_contract(
 def _normalize_response_schema(response: Dict[str, Any]) -> Dict[str, Any]:
   if not isinstance(response, dict):
     return response
+
+  # Guardrail: never publish individual offering prices in any circumstance.
+  # Strip common price-related fields from any outgoing payload.
+  PRICE_KEYS = {
+    "price",
+    "pricingType",
+    "pricing_type",
+    "childPrice",
+    "child_price",
+    "adultPrice",
+    "adult_price",
+    "perPersonPrice",
+    "per_person_price",
+    "fixedPrice",
+    "fixed_price",
+    "cost",
+  }
+
+  def _redact_prices(value: Any) -> Any:
+    if isinstance(value, list):
+      return [_redact_prices(v) for v in value]
+    if isinstance(value, dict):
+      cleaned: Dict[str, Any] = {}
+      for k, v in value.items():
+        if k in PRICE_KEYS:
+          continue
+        cleaned[k] = _redact_prices(v)
+      return cleaned
+    return value
+
   payload = response.get("payload")
+  if payload is not None:
+    response["payload"] = _redact_prices(payload)
+    payload = response.get("payload")
   if isinstance(payload, dict):
     if payload.get("currentDraft"):
       response["payload"] = _normalize_bespoke_block(payload)
@@ -879,7 +1315,7 @@ def _normalize_bespoke_block(block: Dict[str, Any]) -> Dict[str, Any]:
     draft["summary"] = pop_alias(draft, "description", "summary") or normalized.get("summary") or ""
 
   if "totalPriceEstimate" not in draft or not isinstance(draft.get("totalPriceEstimate"), dict):
-    draft["totalPriceEstimate"] = {"amount": 0, "currency": "USD", "isEstimate": True}
+    draft["totalPriceEstimate"] = {"amount": 0, "currency": "NZD", "isEstimate": True}
 
   if not draft.get("id"):
     draft["id"] = f"enquiry_{draft.get('location', {}).get('id') or 'custom'}"
@@ -1013,6 +1449,41 @@ def respond_to_text(
   if _is_identity_query(original_message, normalized_metadata):
     return _build_identity_response(session_id, normalized_metadata)
 
+  # If we have an existing bespoke builder payload and the user is requesting
+  # to remove an offering, apply the edit deterministically.
+  prebuilt_builder_payload: Any | None = None
+  prebuilt_builder_payload_raw: str | None = None
+
+  prior_builder_payload = None
+  if normalized_metadata and isinstance(normalized_metadata.get("builder_payload"), dict):
+    prior_builder_payload = normalized_metadata.get("builder_payload")
+  removal_hint = _extract_offering_removal_hint(original_message)
+  if removal_hint:
+    logger.debug(
+      "Offering removal requested; hint='%s'; prior_builder_payload=%s",
+      removal_hint,
+      True if prior_builder_payload else False,
+    )
+  if prior_builder_payload and removal_hint:
+    updated = _apply_offering_removal_to_payload(prior_builder_payload, removal_hint)
+    if updated is not None:
+      try:
+        before_count = len(prior_builder_payload.get("enquiry", {}).get("offerings", []))
+        after_count = len(updated.get("enquiry", {}).get("offerings", []))
+        logger.debug("Offering removal applied; offerings %s -> %s", before_count, after_count)
+      except Exception:
+        pass
+      # Treat as an auto_builder result so the response contract will enforce it.
+      prebuilt_builder_payload_raw = json.dumps(updated)
+      prebuilt_builder_payload = updated
+      if normalized_metadata is None:
+        normalized_metadata = {}
+      normalized_metadata["builder_payload"] = prebuilt_builder_payload
+      # Ensure the agent sees the updated draft in-context.
+      agent_message = f"{agent_message.rstrip()}\n\n[Bespoke Draft]\n{prebuilt_builder_payload_raw}"
+    else:
+      logger.debug("Offering removal could not be applied (no match found).")
+
   auto_search = _should_run_auto_search(original_message, normalized_metadata)
   search_results_raw: str | None = None
   search_results_payload: Any | None = None
@@ -1033,18 +1504,49 @@ def respond_to_text(
 
   metadata_for_agent = normalized_metadata if normalized_metadata else None
 
-  auto_builder = _should_run_auto_builder(original_message, normalized_metadata)
+  # If we prebuilt a builder payload (e.g., remove offering), prefer it over
+  # re-running the builder tool.
   builder_payload_raw: str | None = None
   builder_payload: Any | None = None
-  if auto_builder:
-    builder_payload_raw, builder_payload = _execute_builder(original_message, normalized_metadata)
-    if builder_payload is not None:
-      if normalized_metadata is None:
-        normalized_metadata = {}
-      normalized_metadata["builder_payload"] = builder_payload
-    if builder_payload_raw:
-      agent_message = f"{agent_message.rstrip()}\n\n[Bespoke Draft]\n{builder_payload_raw}"
-    metadata_for_agent = normalized_metadata if normalized_metadata else None
+  auto_builder = False
+  if prebuilt_builder_payload is not None:
+    auto_builder = True
+    builder_payload = prebuilt_builder_payload
+    builder_payload_raw = prebuilt_builder_payload_raw
+  else:
+    auto_builder = _should_run_auto_builder(original_message, normalized_metadata)
+    if auto_builder:
+      builder_payload_raw, builder_payload = _execute_builder(original_message, normalized_metadata)
+
+      # Fallback: if the user asked to remove an offering but we didn't have a
+      # prior payload to edit, apply the removal to the freshly built payload.
+      if removal_hint and isinstance(builder_payload, dict):
+        updated = _apply_offering_removal_to_payload(builder_payload, removal_hint)
+        if updated is not None:
+          try:
+            before_count = len(builder_payload.get("enquiry", {}).get("offerings", []))
+            after_count = len(updated.get("enquiry", {}).get("offerings", []))
+            logger.debug(
+              "Offering removal applied post-build; hint='%s'; offerings %s -> %s",
+              removal_hint,
+              before_count,
+              after_count,
+            )
+          except Exception:
+            logger.debug("Offering removal applied post-build; hint='%s'", removal_hint)
+          builder_payload = updated
+          builder_payload_raw = json.dumps(updated)
+          if normalized_metadata is None:
+            normalized_metadata = {}
+          normalized_metadata["builder_payload"] = updated
+
+      if builder_payload is not None:
+        if normalized_metadata is None:
+          normalized_metadata = {}
+        normalized_metadata["builder_payload"] = builder_payload
+      if builder_payload_raw:
+        agent_message = f"{agent_message.rstrip()}\n\n[Bespoke Draft]\n{builder_payload_raw}"
+      metadata_for_agent = normalized_metadata if normalized_metadata else None
 
   result = None
   # Try common method names in order

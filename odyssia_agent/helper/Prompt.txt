@@ -40,7 +40,7 @@ Output MUST be a single raw JSON object matching this schema:
 Type rules:
 - package_recommendation → `payload` MUST be the EXACT JSON array returned by `search_offerings`. NEVER create or modify offering objects. Each offering MUST include: id, title, description, locationId, locationName, category, duration, price, currency, provider, imageUrl. DO NOT invent offerings with different structures.
 - location_selection → `payload` MUST be an ARRAY of distinct location objects (NOT a builder object). Each item MUST include: `locationId`, `locationName`, and `imageUrl`. Do NOT use `bespoke_builder` type for this case.
-- bespoke_builder → `payload` is the object returned by `build_bespoke_builder`/`start_bespoke_builder`. ONLY use this type when a SINGLE location is confirmed and you are starting the enquiry process. NEVER use this type for location discovery/selection.
+- bespoke_builder → `payload` is the object returned by `build_bespoke_builder`/`start_bespoke_builder` and MUST match `{ "enquiry": { "title", "message", "date", "participants", "offerings": [{"id","name","description"}], "specialRequests": [], "estCost": {"amount","currency"} } }`.
 - bespoke_iteration → `payload` is { "recommendations": [...], "builder": { ... } } when both tools are run in one turn.
 - text → `payload` is null.
 

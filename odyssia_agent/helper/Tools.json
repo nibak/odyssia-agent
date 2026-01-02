@@ -82,7 +82,7 @@
                     },
                     "currency": {
                         "type": "string",
-                        "default": "USD"
+                        "default": "NZD"
                     }
                 },
                 "required": [
@@ -136,7 +136,7 @@
                     },
                     "currency": {
                         "type": "string",
-                        "default": "USD"
+                        "default": "NZD"
                     }
                 },
                 "required": []

@@ -3,6 +3,7 @@ import os
 import re
 import logging
 from typing import List, Dict, Any, Optional, Tuple
+from decimal import Decimal, InvalidOperation
 import json
 import requests
 from openai import AzureOpenAI
@@ -11,7 +12,7 @@ from pinecone import Pinecone
 # Set up logging
 logger = logging.getLogger(__name__)
 
-# Configuration (defaults match location_embeddor.py)
+# Configuration
 AZURE_OPENAI_ENDPOINT = os.getenv("AZURE_OPENAI_ENDPOINT", "https://kaart-mbvvcj12-eastus2.cognitiveservices.azure.com/")
 AZURE_OPENAI_DEPLOYMENT = os.getenv("AZURE_OPENAI_DEPLOYMENT", "text-embedding-3-small")
 AZURE_OPENAI_API_VERSION = os.getenv("AZURE_OPENAI_API_VERSION", "2024-12-01-preview")
@@ -157,8 +158,6 @@ class OfferingSearcher:
                     'locationShortDescription': metadata.get('location_short_description'),
                     'category': metadata.get('location_attraction_name'),
                     'duration': metadata.get('duration'),
-                    'price': metadata.get('price'),
-                    'currency': metadata.get('currency'),
                     'provider': metadata.get('provider'),
                     'imageUrl': metadata.get('location_photo'),
                     # Optional metadata used for bespoke discovery filtering.
@@ -241,7 +240,6 @@ def get_bespoke_variables(location_id: Optional[str] = None) -> str:
     
     headers = {
         "Accept": "application/json",
-        "Authorization": "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJhdXRoU291cmNlIjoiZW1haWwiLCJlbWFpbCI6ImRldkBqb3VybmV5bWF0ZS5jby5ueiIsImV4cCI6MTc2OTkxMzU1OSwiaWF0IjoxNzY3MzIxNTU5LCJpc3MiOiJqb3VybmV5bWF0ZSIsInJvbGUiOiJhdXRoZW50aWNhdGVkIiwic3ViIjoiNThiMDE2OTMtYzcwOC00YTM0LWFjODQtNjg3OTVjN2Y0YzZhIiwidG9rZW5UeXBlIjoiY3VzdG9tZXIiLCJ1c2VySWQiOjV9.S9PfeiBiH9bUksKVJJXMC9yKIWyHiZNQAm4-2Z7S0HU",
     }
     params: Dict[str, Any] = {}
     if location_id:
@@ -255,18 +253,17 @@ def get_bespoke_variables(location_id: Optional[str] = None) -> str:
         logger.info("No location_id provided, fetching all variables")
     
     # Prefer runtime bearer token from API request
-    token_source = "hardcoded"
+    token_source = "none"
     if JOURNEYMATE_BEARER:
         headers["Authorization"] = f"Bearer {JOURNEYMATE_BEARER}"
         token_source = "JOURNEYMATE_BEARER (runtime)"
-        logger.info(f"Using runtime bearer token (first 20 chars): {JOURNEYMATE_BEARER[:20]}...")
     elif JOURNEYMATE_API_KEY:
         # Fallback to env only if no runtime token provided
         headers["Authorization"] = f"Bearer {JOURNEYMATE_API_KEY}"
         token_source = "JOURNEYMATE_API_KEY (env)"
-        logger.info(f"Using env API key (first 20 chars): {JOURNEYMATE_API_KEY[:20]}...")
     else:
-        logger.info("Using hardcoded bearer token")
+        logger.warning("No JourneyMate bearer token available (set JOURNEYMATE_BEARER at runtime or JOURNEYMATE_API_KEY env var).")
+        return json.dumps({"error": "Missing JourneyMate bearer token"}, indent=2)
     
     logger.info(f"Token source: {token_source}")
     logger.info(f"Request params: {params}")
@@ -391,12 +388,185 @@ def _build_services_catalog(variables: List[Dict[str, Any]]) -> Tuple[List[str],
             "Duration (mins)": variable.get("duration"),
             "Availability": variable.get("availability"),
             "Active": variable.get("isActive"),
-            "Price": variable.get("price"),
         }
         offer["attributes"] = {k: v for k, v in attrs.items() if v is not None}
         services.append(offer)
 
     return capabilities, services
+
+
+def _as_offering_id(value: Any) -> Optional[str]:
+    """Return a stable offering id string if present, else None.
+
+    We intentionally do NOT synthesize ids (e.g. var_0) because the client
+    treats ids as actionable references.
+    """
+    if value is None:
+        return None
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str):
+        text = value.strip()
+        return text or None
+    return None
+
+
+def _coerce_offering_category(value: Any) -> str:
+    allowed = {"tasting", "tour", "dining", "accommodation", "transport", "service"}
+    if isinstance(value, str):
+        candidate = value.strip().lower()
+        if candidate in allowed:
+            return candidate
+    return "service"
+
+
+def _build_offerings_from_bespoke_dataset(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Build offerings list strictly from JourneyMate bespoke dataset entries."""
+    offerings: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+
+        raw_id = (
+            entry.get("offeringId")
+            or entry.get("offering_id")
+            or entry.get("id")
+            or entry.get("uuid")
+        )
+        offering_id = _as_offering_id(raw_id)
+        if not offering_id or offering_id in seen:
+            continue
+
+        name = _clean_phrase(entry.get("name") or entry.get("title"))
+        description = _clean_phrase(entry.get("description") or entry.get("tagline") or entry.get("shortDescription"))
+        if not name:
+            continue
+
+        offer: Dict[str, Any] = {
+            "id": offering_id,
+            "name": name,
+            "description": description or "",
+            "category": _coerce_offering_category(entry.get("category") or entry.get("type")),
+        }
+
+        image_url = entry.get("imageUrl") or entry.get("image_url")
+        if isinstance(image_url, str) and image_url.strip():
+            offer["imageUrl"] = image_url.strip()
+
+        offerings.append(offer)
+        seen.add(offering_id)
+
+    return offerings
+
+
+def _parse_decimal_amount(value: Any) -> Optional[Decimal]:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            return Decimal(str(value))
+        except Exception:
+            return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        text = text.replace(",", "")
+        text = re.sub(r"[^0-9.\-]", "", text)
+        if not text:
+            return None
+        try:
+            return Decimal(text)
+        except (InvalidOperation, ValueError):
+            return None
+    return None
+
+
+def _normalize_pricing_type(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    t = value.strip().lower()
+    if not t:
+        return ""
+    t = t.replace("_", " ")
+    t = re.sub(r"\s+", " ", t)
+    if t in {"fixed", "flat", "flat rate"}:
+        return "fixed"
+    if t in {"per person", "per pax", "pp"}:
+        return "per_person"
+    if t in {"on demand", "ondemand", "quote", "quoted"}:
+        return "on_demand"
+    return t
+
+
+def _compute_est_cost_from_bespoke_dataset(
+    entries: List[Dict[str, Any]],
+    *,
+    offering_ids: Optional[set[str]] = None,
+    participants: int = 1,
+) -> Decimal:
+    total = Decimal("0")
+    pax = participants if isinstance(participants, int) and participants > 0 else 1
+
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+
+        raw_id = (
+            entry.get("offeringId")
+            or entry.get("offering_id")
+            or entry.get("id")
+            or entry.get("uuid")
+        )
+        oid = _as_offering_id(raw_id)
+        if offering_ids is not None and (not oid or oid not in offering_ids):
+            continue
+
+        pricing_type = _normalize_pricing_type(entry.get("pricingType") or entry.get("pricing_type"))
+        amount = _parse_decimal_amount(entry.get("price"))
+        if amount is None or amount <= 0:
+            continue
+
+        if pricing_type == "per_person":
+            total += amount * Decimal(pax)
+        elif pricing_type == "fixed" or pricing_type == "":
+            total += amount
+        elif pricing_type == "on_demand":
+            continue
+        else:
+            total += amount
+
+    return total
+
+
+def compute_bespoke_est_cost(
+    *,
+    location_id: str,
+    offering_ids: List[str],
+    participants: int = 1,
+    currency: str = "NZD",
+) -> Dict[str, str]:
+    """Compute a single estimated total cost for a set of offerings.
+
+    Pricing types from JourneyMate bespoke variables:
+    - fixed: add once
+    - per person: multiply by participants
+    - on demand: excluded (not computable)
+    """
+    dataset: Any = []
+    try:
+        if _coerce_numeric_id(location_id):
+            raw = get_bespoke_variables(location_id=location_id)
+            dataset = json.loads(raw)
+    except Exception:
+        dataset = []
+
+    variables, _location_meta, _has_bespoke = _extract_bespoke_dataset(dataset)
+    ids = {str(x).strip() for x in (offering_ids or []) if isinstance(x, (str, int)) and str(x).strip()}
+    total = _compute_est_cost_from_bespoke_dataset(variables, offering_ids=ids if ids else None, participants=participants)
+    return {"amount": str(total), "currency": currency}
 
 
 def _match_requests_to_capabilities(requests: Optional[List[str]], variables: List[Dict[str, Any]]) -> Tuple[List[str], List[str]]:
@@ -438,6 +608,40 @@ def _list_to_sentence(items: List[str]) -> str:
     return ", ".join(items[:-1]) + f", and {items[-1]}"
 
 
+def _build_enquiry_message(
+    *,
+    location_name: str,
+    participants: int,
+    interests: List[str],
+    budget: str,
+    missing_requests: List[str],
+    description: str,
+) -> str:
+    cleaned_description = (description or "").strip()
+    cleaned_interests = [i.strip() for i in (interests or []) if isinstance(i, str) and i.strip()]
+    cleaned_missing = [r.strip() for r in (missing_requests or []) if isinstance(r, str) and r.strip()]
+
+    guest_label = "guest" if participants == 1 else "guests"
+
+    # Prefer an explicit agent-provided summary if present.
+    if cleaned_description:
+        base = cleaned_description
+    else:
+        base = f"Hi {location_name}, I'm interested in a bespoke experience for {participants} {guest_label}."
+        if cleaned_interests:
+            base += f" Key interests: {_list_to_sentence(cleaned_interests)}."
+
+    extras: List[str] = []
+    if cleaned_missing:
+        extras.append(f"Special requests to confirm: {_list_to_sentence(cleaned_missing)}")
+    if isinstance(budget, str) and budget.strip():
+        extras.append(f"Budget preference: {budget.strip()}")
+
+    if extras:
+        return base.rstrip() + " " + "; ".join(extras).rstrip("; ") + "."
+    return base
+
+
 def build_bespoke_builder(
     location_id: str,
     location_name: str,
@@ -446,7 +650,7 @@ def build_bespoke_builder(
     budget: str = "standard",
     participants: int = 2,
     interests: Optional[List[str]] = None,
-    currency: str = "USD"
+    currency: str = "NZD"
 ) -> str:
     """
     Compose an enquiry-style BespokeBuilderPayload summarizing what the business
@@ -484,7 +688,7 @@ def build_bespoke_builder(
     if has_bespoke is False:
         raise ValueError(f"{location_name} does not accept bespoke enquiries.")
 
-    capabilities, services_offerings = _build_services_catalog(variables)
+    capabilities, _services_offerings = _build_services_catalog(variables)
     matched_capabilities, missing_requests = _match_requests_to_capabilities(interests, variables)
 
     special_requests_payload = [
@@ -498,30 +702,38 @@ def build_bespoke_builder(
 
     enquiry_title = f"Bespoke enquiry with {location_name}"
     
-    # Convert services to simple offerings format
-    offerings_list = [
-        {
-            "id": service["id"],
-            "name": service["name"],
-            "description": service["description"]
-        }
-        for service in services_offerings
-    ]
+    # Offerings must come from JourneyMate bespoke dataset (no synthetic ids).
+    offerings_list = _build_offerings_from_bespoke_dataset(variables)
+    offering_ids_for_est = {o.get("id") for o in offerings_list if isinstance(o, dict) and o.get("id")}
+    est_total = _compute_est_cost_from_bespoke_dataset(
+        variables,
+        offering_ids=offering_ids_for_est if offering_ids_for_est else None,
+        participants=participants,
+    )
     
     # Convert special requests to simple string array
     special_requests_list = [req for req in missing_requests]
+
+    enquiry_message = _build_enquiry_message(
+        location_name=location_name,
+        participants=participants,
+        interests=interests,
+        budget=budget,
+        missing_requests=missing_requests,
+        description=description,
+    )
     
     payload = {
         "enquiry": {
             "title": enquiry_title,
+            "locationId": str(location_id) if location_id is not None else "",
+            "locationName": location_name,
+            "message": enquiry_message,
             "date": "",  # To be filled by caller or agent
             "participants": participants,
             "offerings": offerings_list,
             "specialRequests": special_requests_list,
-            "estCost": {
-                "amount": "0",
-                "currency": currency
-            }
+            "estCost": {"amount": str(est_total), "currency": currency},
         }
     }
 
@@ -536,7 +748,7 @@ def start_bespoke_builder(
     budget: str = "standard",
     participants: int = 2,
     interests: Optional[List[str]] = None,
-    currency: str = "USD"
+    currency: str = "NZD"
 ) -> str:
     """
     Convenience tool to start a bespoke enquiry payload without requiring known

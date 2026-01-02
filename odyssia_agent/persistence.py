@@ -23,6 +23,7 @@ except Exception as e:
     logger.error(f"Failed to initialize database engine: {e}")
 
 _IN_MEMORY_HISTORY: Dict[str, List[Dict[str, str]]] = {}
+_IN_MEMORY_LAST_AGENT_MESSAGE: Dict[str, Dict[str, Any]] = {}
 
 
 def _append_history_memory(session_id: str, role: str, content: Optional[str]) -> None:
@@ -131,3 +132,54 @@ def record_message(
             _append_history_memory(session_id, memory_role, content)
     else:
         _append_history_memory(session_id, memory_role, content)
+
+    # Keep a lightweight, in-memory snapshot of the last agent payload.
+    # This is used to preserve builder context even when DATABASE_URL is not set.
+    if role == "agent":
+        _IN_MEMORY_LAST_AGENT_MESSAGE[session_id] = {
+            "message_type": message_type,
+            "payload": payload,
+            "content": content,
+        }
+
+
+def get_last_agent_message(session_id: str) -> Optional[Dict[str, Any]]:
+    """Return the most recent agent message metadata (type, payload).
+
+    If a DB is configured, fetch from the messages table. Otherwise, use the
+    in-memory snapshot updated by record_message.
+    """
+    if DB_ENGINE:
+        try:
+            with DB_ENGINE.connect() as conn:
+                row = conn.execute(
+                    text(
+                        """
+                        SELECT message_type, payload, content
+                        FROM agent.messages
+                        WHERE session_id = :session_id
+                          AND sender = 'agent'
+                        ORDER BY created_at DESC
+                        LIMIT 1
+                        """
+                    ),
+                    {"session_id": session_id},
+                ).fetchone()
+            if not row:
+                return None
+            payload_value = None
+            if row.payload is not None:
+                try:
+                    payload_value = json.loads(row.payload) if isinstance(row.payload, str) else row.payload
+                except Exception:
+                    payload_value = row.payload
+            return {
+                "message_type": row.message_type,
+                "payload": payload_value,
+                "content": row.content,
+            }
+        except SQLAlchemyError as e:
+            logger.error(f"Failed to fetch last agent message from DB: {e}")
+            return None
+
+    return _IN_MEMORY_LAST_AGENT_MESSAGE.get(session_id)

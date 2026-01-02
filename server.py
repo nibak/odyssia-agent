@@ -17,9 +17,14 @@ except Exception:
 
 from odyssia_agent.agent import respond_to_text
 from odyssia_agent.tools import set_journeymate_bearer
-from odyssia_agent.persistence import get_session_history, record_message, ensure_session
+from odyssia_agent.persistence import get_session_history, record_message, ensure_session, get_last_agent_message
 
 logger = logging.getLogger("odyssia_api")
+
+# Best-effort in-process session cache.
+# This prevents context loss when the client does not echo button values or
+# when DB persistence isn't available.
+_SESSION_CACHE: Dict[str, Dict[str, Any]] = {}
 
 app = FastAPI(title="Odyssia Agent API", version="0.1.0")
 
@@ -159,6 +164,71 @@ def _normalize_agent_response(result: Any) -> Dict[str, Any]:
     return {"type": "text", "message": str(result)}
 
 
+def _infer_location_from_location_selection(prior: Dict[str, Any]) -> Optional[Dict[str, str]]:
+    """Infer the selected location from a prior location_selection response.
+
+    Some clients don't send the button value (e.g., "38") and instead send
+    follow-up preferences like "February and something wine related".
+    In that case, we pick the location explicitly mentioned in the prior
+    assistant message, falling back to a single-option payload.
+    """
+    if not isinstance(prior, dict):
+        return None
+    payload = prior.get("payload")
+    if not isinstance(payload, list) or not payload:
+        return None
+    content = prior.get("content") or ""
+    content_norm = content.lower() if isinstance(content, str) else ""
+
+    candidates: List[Dict[str, str]] = []
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+        loc_id = str(item.get("locationId") or "").strip()
+        loc_name = str(item.get("locationName") or "").strip()
+        if not loc_id or not loc_id.isdigit() or not loc_name:
+            continue
+        candidates.append({"location_id": loc_id, "location_name": loc_name})
+
+    if not candidates:
+        return None
+
+    # 1) Prefer a candidate whose name appears in the prior message.
+    for candidate in candidates:
+        if candidate["location_name"].lower() in content_norm:
+            return candidate
+
+    # 2) If only one option exists, pick it.
+    if len(candidates) == 1:
+        return candidates[0]
+
+    return None
+
+
+def _cache_get(session_id: str) -> Dict[str, Any]:
+    return _SESSION_CACHE.setdefault(session_id, {})
+
+
+def _extract_location_name_from_builder_payload(payload: Any) -> Optional[str]:
+    if not isinstance(payload, dict):
+        return None
+    enquiry = payload.get("enquiry")
+    if not isinstance(enquiry, dict):
+        return None
+    for key in ("locationName", "location_name"):
+        val = enquiry.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    title = enquiry.get("title")
+    if isinstance(title, str):
+        m = title.strip()
+        prefix = "Bespoke enquiry with "
+        if m.startswith(prefix):
+            rest = m[len(prefix):].strip()
+            return rest or None
+    return None
+
+
 @app.get("/health")
 def health_check():
     return {"status": "ok"}
@@ -177,6 +247,64 @@ def agent_respond(req: AgentRequest, authorization: Optional[str] = Header(defau
 
     _ensure_session_safe(session_id, user_id)
     history_snapshot = _safe_history(session_id)
+
+    cache = _cache_get(session_id)
+
+    # Preserve bespoke builder context across turns.
+    # The LLM may not repeat location details when the user says things like
+    # "remove Ayrburn Winery Tasting", so we pass the last builder payload
+    # back in metadata for deterministic editing.
+    prior = None
+    try:
+        prior = get_last_agent_message(session_id)
+    except Exception as exc:
+        logger.warning(f"Failed to fetch prior agent message: {exc}")
+
+    if req.metadata is None:
+        req.metadata = {}
+
+    # If we have cached builder/location context and the client didn't provide it,
+    # inject it.
+    if "builder_payload" not in req.metadata and cache.get("builder_payload") is not None:
+        req.metadata["builder_payload"] = cache.get("builder_payload")
+        req.metadata.setdefault("intent", "bespoke_builder")
+    if "location_id" not in req.metadata and isinstance(cache.get("location_id"), str):
+        req.metadata["location_id"] = cache.get("location_id")
+    if "location_name" not in req.metadata and isinstance(cache.get("location_name"), str):
+        req.metadata["location_name"] = cache.get("location_name")
+    if isinstance(prior, dict) and prior.get("message_type") == "bespoke_builder":
+        if "builder_payload" not in req.metadata and prior.get("payload") is not None:
+            req.metadata["builder_payload"] = prior.get("payload")
+        # Hint intent to keep the agent in builder mode.
+        req.metadata.setdefault("intent", "bespoke_builder")
+
+        # Best-effort: cache any location name we can derive from the builder payload.
+        loc_name = _extract_location_name_from_builder_payload(prior.get("payload"))
+        if loc_name:
+            req.metadata.setdefault("location_name", loc_name)
+
+    # If the prior turn was a location_selection and the client did not send the
+    # selected location back (common when UI keeps local state), infer it.
+    if isinstance(prior, dict) and prior.get("message_type") == "location_selection":
+        has_location = isinstance(req.metadata, dict) and (
+            (isinstance(req.metadata.get("location_id"), str) and req.metadata.get("location_id").strip())
+            or (isinstance(req.metadata.get("location_name"), str) and req.metadata.get("location_name").strip())
+        )
+        if not has_location:
+            inferred = _infer_location_from_location_selection(prior)
+            if inferred:
+                req.metadata.setdefault("location_id", inferred.get("location_id"))
+                req.metadata.setdefault("location_name", inferred.get("location_name"))
+                req.metadata.setdefault("intent", "bespoke_builder")
+                # Force builder so preference-only replies still generate a draft.
+                req.metadata.setdefault("force_auto_builder", True)
+
+    # Keep cache in sync with any explicit metadata.
+    if isinstance(req.metadata.get("location_id"), str) and req.metadata.get("location_id").strip().isdigit():
+        cache["location_id"] = req.metadata.get("location_id").strip()
+    if isinstance(req.metadata.get("location_name"), str) and req.metadata.get("location_name").strip():
+        cache["location_name"] = req.metadata.get("location_name").strip()
+
     _record_message_safe(
         session_id,
         role="user",
@@ -204,6 +332,17 @@ def agent_respond(req: AgentRequest, authorization: Optional[str] = Header(defau
     assistant_message = response_body.get("message") or json.dumps(response_body)
     assistant_payload = response_body.get("payload")
     assistant_type = response_body.get("type") or "text"
+
+    # Update in-process cache.
+    cache["last_type"] = assistant_type
+    cache["last_payload"] = assistant_payload
+    if assistant_type == "bespoke_builder" and assistant_payload is not None:
+        cache["builder_payload"] = assistant_payload
+        loc_name = _extract_location_name_from_builder_payload(assistant_payload)
+        if loc_name:
+            cache["location_name"] = loc_name
+    if assistant_type == "location_selection" and assistant_payload is not None:
+        cache["location_selection_payload"] = assistant_payload
 
     _record_message_safe(
         session_id,

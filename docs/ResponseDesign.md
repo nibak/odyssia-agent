@@ -355,6 +355,7 @@ manual confirmation.
     "availableCategories": [],
     "enquiry": {
       "title": "Bespoke enquiry with Appellation Wine Tours",
+      "message": "Hi Appellation Wine Tours, I'm interested in a bespoke experience for 4 guests. Key interests: helicopter arrival, vineyard privacy, and flexible tasting pace. Special requests to confirm: Michelin-level picnic setup; Budget preference: luxury.",
       "summary": "Your request will be sent to Appellation Wine Tours for 4 guests...",
       "operator": {
         "name": "Appellation Wine Tours",

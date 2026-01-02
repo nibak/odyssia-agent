@@ -25,16 +25,16 @@ Pinecone location-offerings index
 - `.env` file or exported variables for:
   - `AZURE_API_KEY`, `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT`, `AZURE_OPENAI_API_VERSION`
   - `PINECONE_API_KEY`, `PINECONE_ENVIRONMENT`, `PINECONE_INDEX_NAME`
-- A valid bearer token for Journeymate's Locations API (currently hard-coded in [location_embeddor.py](location_embeddor.py); replace with a secure secret store in production).
+- A valid bearer token for Journeymate's Locations API via `JOURNEYMATE_API_KEY` (or `JOURNEYMATE_LOCATIONS_BEARER`).
 - Python dependencies listed in `requirements.txt` (notably `openai`, `pinecone-client`, `python-dotenv`, `requests`).
 
 ## Lifecycle
 
 1. **Bootstrap** – Environment variables are read via `load_dotenv('.env')`; API clients for Azure OpenAI and Pinecone are created in `LocationEmbedder.__init__()`.
 2. **Ingest locations** – `fetch_locations()` either loads a JSON file or calls `https://api.getjourneymate.com/locations` with the configured bearer token.
-3. **Enrich offerings** – For each offering within every location, `create_offering_embedding_text()` builds a context-rich string that mixes offering details (name, category, description, price) with location metadata (region, summary).
+3. **Enrich offerings** – For each offering within every location, `create_offering_embedding_text()` builds a context-rich string that mixes offering details (name, category, description) with location metadata (region, summary).
 4. **Generate embeddings** – `create_embedding()` sends the string to Azure OpenAI's `text-embedding-3-small` deployment and returns the resulting 1,536-dimensional vector.
-5. **Compile metadata** – `prepare_offering_metadata()` normalizes useful structured attributes (IDs, categories, prices, region, linked photo) to accompany each vector.
+5. **Compile metadata** – `prepare_offering_metadata()` normalizes useful structured attributes (IDs, categories, region, linked photo) to accompany each vector.
 6. **Persist in Pinecone** – `get_or_create_index()` ensures the `location-offerings` index exists (using `ServerlessSpec` for AWS `us-east-1` by default). `upsert_to_pinecone()` batches vectors (100 at a time) and stores them with cosine similarity metric.
 7. **Command-line entrypoint** – `process_locations()` orchestrates the entire pipeline, while `main()` wires command-line flags and kicks everything off.
 
@@ -68,5 +68,5 @@ python3 location_embeddor.py --delete-all
 
 - **Rate limits** – `upsert_to_pinecone()` includes a short sleep between batches; tune `batch_size` or the delay if you see throttling by Pinecone or Azure OpenAI.
 - **Data freshness** – Schedule periodic runs (e.g., cron or CI) to keep Pinecone synchronized with Journeymate's latest offerings.
-- **Security** – Move the hard-coded bearer token into a secret manager and rotate all API keys regularly.
+- **Security** – Store bearer tokens in environment variables or a secret manager and rotate all API keys regularly.
 - **Observability** – Logging already includes location/offering IDs, making it straightforward to trace failures when combined with your orchestration platform's log viewer.

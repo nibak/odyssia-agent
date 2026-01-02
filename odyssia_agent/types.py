@@ -38,6 +38,7 @@ class EnquiryOperator(BaseModel):
 
 class EnquirySummary(BaseModel):
     title: str
+    message: Optional[str] = None
     summary: str
     operator: EnquiryOperator
     businessCapabilities: List[str]

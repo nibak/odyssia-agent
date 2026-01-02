@@ -45,9 +45,12 @@ class LocationEmbedder:
         
         # API endpoints
         self.locations_endpoint = "https://api.getjourneymate.com/locations"
-        
-        # Use the provided token
-        self.bearer_token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJhdXRoU291cmNlIjoiZW1haWwiLCJlbWFpbCI6InRlc3RAZ21haWwuY29tIiwiZXhwIjoxNzY2MzAxOTY2LCJmb3JjZVBhc3N3b3JkUmVzZXQiOmZhbHNlLCJpYXQiOjE3NjYyMTU1NjYsImlzcyI6ImpvdXJuZXltYXRlIiwicm9sZSI6ImlzZGV2Iiwic2NvcGUiOlsicmVhZC1sb2NhdGlvbnMiLCJ3cml0ZS1sb2NhdGlvbnMiLCJyZWFkLWJvb2tpbmciLCJ3cml0ZS1ib29raW5nIiwicmVhZC1hbmFseXRpY3MiXSwidG9rZW5UeXBlIjoiYnVzaW5lc3MiLCJ1c2VySWQiOjJ9.eq9b_MGkjE2swf9GwNLH2EJ1RUWffxTXtY5_rxzVMXc"
+
+        # JourneyMate auth (no hard-coded secrets).
+        # Prefer the same env var used by the API server/tools.
+        self.bearer_token = os.getenv("JOURNEYMATE_API_KEY") or os.getenv("JOURNEYMATE_LOCATIONS_BEARER")
+        if not self.bearer_token:
+            raise ValueError("JOURNEYMATE_API_KEY (or JOURNEYMATE_LOCATIONS_BEARER) is required to fetch locations")
         
     def delete_all_vectors(self):
         """Delete all vectors from Pinecone index"""
@@ -155,10 +158,6 @@ class LocationEmbedder:
             text_parts.append(f"Category: {offering['category']}")
         if offering.get('description'):
             text_parts.append(f"Description: {offering['description']}")
-        if offering.get('price'):
-            text_parts.append(f"Price: ${offering['price']}")
-        if offering.get('pricingType'):
-            text_parts.append(f"Pricing Type: {offering['pricingType']}")
         if offering.get('duration'):
             text_parts.append(f"Duration Minutes: {offering['duration']}")
             
@@ -228,13 +227,6 @@ class LocationEmbedder:
             metadata['offering_count'] = len(offerings)
             metadata['offering_names'] = [offering.get('name', '') for offering in offerings if offering.get('name')]
             
-            # Calculate price range
-            prices = [offering.get('price') for offering in offerings if offering.get('price') is not None]
-            if prices:
-                metadata['min_price'] = min(prices)
-                metadata['max_price'] = max(prices)
-                metadata['avg_price'] = sum(prices) / len(prices)
-            
             # Get categories from offerings
             categories = [offering.get('category') for offering in offerings if offering.get('category')]
             if categories:
@@ -263,10 +255,7 @@ class LocationEmbedder:
             'description': offering.get('description', ''),
             'offering_description': offering.get('description', ''),
             'category': offering.get('category', ''),
-            'price': offering.get('price'),
             'duration': offering.get('duration'),
-            'pricing_type': offering.get('pricingType', ''),
-            'pricingType': offering.get('pricingType', ''),
             
             # Link to location
             'location_id': location.get('id'),
