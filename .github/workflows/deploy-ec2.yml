@@ -58,12 +58,13 @@ jobs:
           AZURE_API_VERSION: ${{ secrets.AZURE_API_VERSION }}
           ENV: PROD
           JOURNEYMATE_API_URL: https://api.getjourneymate.com
+          JOURNEYMATE_API_KEY: ${{ secrets.JOURNEYMATE_API_KEY }}
           PINECONE_API_KEY: ${{ secrets.PINECONE_API_KEY }}
         with:
           host: ${{ secrets.EC2_HOST }}
           username: ec2-user
           key: ${{ secrets.EC2_SSH_KEY }}
-          envs: IMAGE_URI,AZURE_API_BASE,AZURE_API_KEY,AZURE_API_VERSION,AZURE_OPENAI_KEY,DATABASE_URL,ENV,JOURNEYMATE_API_KEY,PINECONE_API_KEY,APP_PORT,JOURNEYMATE_API_URL
+          envs: IMAGE_URI,AZURE_API_BASE,AZURE_API_KEY,AZURE_API_VERSION,AZURE_OPENAI_KEY,DATABASE_URL,ENV,JOURNEYMATE_API_KEY,PINECONE_API_KEY,APP_PORT,JOURNEYMATE_API_URL,JOURNEYMATE_API_KEY
           script: |
             set -euo pipefail
             if ! command -v docker >/dev/null 2>&1; then
@@ -80,5 +81,6 @@ jobs:
               -e AZURE_API_VERSION="$AZURE_API_VERSION" \
               -e ENV="$ENV" \
               -e JOURNEYMATE_API_URL="$JOURNEYMATE_API_URL" \
+              -e JOURNEYMATE_API_KEY="$JOURNEYMATE_API_KEY" \
               -e PINECONE_API_KEY="$PINECONE_API_KEY" \
               "$IMAGE_URI"
